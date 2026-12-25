@@ -82,7 +82,7 @@ rand_chacha = "0.10"
 rand_distr = "0.6"
 # --- canvas / graphics / fonts ---
 skia-safe = "0.99"
-png = "0.17"
+png = "0.18"
 image = { version = "0.25", default-features = false, features = [
   "png",
   "jpeg",
