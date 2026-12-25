@@ -13,6 +13,135 @@
         }
     };
     Object.defineProperty(globalThis, '_browser_oxide', { value: _browser_oxide, configurable: true, enumerable: false, writable: true });
+    _browser_oxide.__nodeById = globalThis.__boNodeById;
+    delete globalThis.__boNodeById;
+    // UA-dispatched events (postMessage deliveries) are trusted in Chrome.
+    // event_bootstrap hands over the private trust minter; capture it here
+    // (humanize.js later deletes the global handle).
+    const _markTrustedEv = (typeof globalThis.__bo_mark_trusted === 'function')
+        ? globalThis.__bo_mark_trusted
+        : (ev) => ev;
+    // Deliver a cross-document message to this window as the UA does: a
+    // trusted MessageEvent dispatched on a later task. Used by the embedder
+    // to route postMessage between frames (each frame has its own isolate).
+    _browser_oxide.__deliverMessage = (data, origin, source) => {
+        const fire = () => {
+            try {
+                globalThis.dispatchEvent(_markTrustedEv(new MessageEvent('message', {
+                    data, origin: String(origin || ''), source: source || null, lastEventId: '', ports: [],
+                })));
+            } catch (_) {}
+        };
+        (globalThis.__bgSetTimeout || globalThis.setTimeout)(fire, 0);
+    };
+    // In-realm frames (no src / about:blank / srcdoc) never reach the Rust
+    // frame loader, so fire their `load` here as the UA does: synchronously
+    // on insertion for the initial about:blank document, on a later task
+    // once a srcdoc document is parsed. Remote src frames are loaded (and
+    // their `load` fired) by the embedder.
+    _browser_oxide.__iframeInserted = (el) => {
+        if (!el || !el.isConnected) return;
+        let hasSrcdoc = el.hasAttribute('srcdoc');
+        if (!hasSrcdoc) { try { const s = el.srcdoc; hasSrcdoc = s != null && String(s) !== ''; } catch (_) {} }
+        const src = (el.getAttribute('src') || '').trim();
+        if (!hasSrcdoc && src && !/^(about:blank|javascript:)/i.test(src)) return;
+        const fire = () => {
+            if (!el.isConnected) return;
+            try { void el.contentWindow; } catch (_) {}
+            try { el.dispatchEvent(_markTrustedEv(new Event('load'))); } catch (_) {}
+        };
+        if (hasSrcdoc) (globalThis.__bgSetTimeout || globalThis.setTimeout)(fire, 0);
+        else fire();
+    };
+
+    // <img> loading: `src` changes start a fetch; the decoded header gives
+    // naturalWidth/Height; `load`/`error` fire as trusted events on a task,
+    // and `complete` is false while the request is in flight.
+    {
+        const _imgStates = new WeakMap();
+        _browser_oxide.__imgState = (el) => _imgStates.get(el) || null;
+        const _u32be = (b, o) => ((b[o] << 24) >>> 0) + (b[o + 1] << 16) + (b[o + 2] << 8) + b[o + 3];
+        const _dims = (b, ctype) => {
+            if (b.length >= 24 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) return [_u32be(b, 16), _u32be(b, 20)];
+            if (b.length >= 10 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return [b[6] | (b[7] << 8), b[8] | (b[9] << 8)];
+            if (b.length >= 4 && b[0] === 0xFF && b[1] === 0xD8) {
+                let i = 2;
+                while (i + 9 < b.length) {
+                    if (b[i] !== 0xFF) { i++; continue; }
+                    const m = b[i + 1];
+                    if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) return [(b[i + 7] << 8) | b[i + 8], (b[i + 5] << 8) | b[i + 6]];
+                    i += 2 + ((b[i + 2] << 8) | b[i + 3]);
+                }
+                return null;
+            }
+            if (b.length >= 30 && b[0] === 0x52 && b[1] === 0x49 && b[8] === 0x57 && b[9] === 0x45) {
+                const f = String.fromCharCode(b[12], b[13], b[14], b[15]);
+                if (f === 'VP8X') return [1 + (b[24] | (b[25] << 8) | (b[26] << 16)), 1 + (b[27] | (b[28] << 8) | (b[29] << 16))];
+                if (f === 'VP8L') { const v = b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24); return [1 + (v & 0x3FFF), 1 + ((v >>> 14) & 0x3FFF)]; }
+                if (f === 'VP8 ') return [(b[26] | (b[27] << 8)) & 0x3FFF, (b[28] | (b[29] << 8)) & 0x3FFF];
+            }
+            if (b.length >= 6 && b[0] === 0 && b[1] === 0 && b[2] === 1 && b[3] === 0) return [b[6] || 256, b[7] || 256];
+            const head = String.fromCharCode.apply(null, Array.from(b.subarray(0, Math.min(b.length, 2048))));
+            if (/<svg[\s>]/i.test(head)) {
+                const w = /<svg[^>]*\swidth=["']?([\d.]+)/i.exec(head), h = /<svg[^>]*\sheight=["']?([\d.]+)/i.exec(head);
+                if (w && h) return [Math.round(+w[1]), Math.round(+h[1])];
+                const vb = /viewBox=["']?\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)/i.exec(head);
+                return vb ? [Math.round(+vb[1]), Math.round(+vb[2])] : [300, 150];
+            }
+            return null;
+        };
+        const _later = (fn) => (globalThis.__bgSetTimeout || globalThis.setTimeout)(fn, 0);
+        const _fireImg = (el, type) => { try { el.dispatchEvent(_markTrustedEv(new Event(type))); } catch (_) {} };
+        _browser_oxide.__imgSrcChanged = (el) => {
+            const raw = el.getAttribute('src');
+            const prev = _imgStates.get(el);
+            const gen = (prev ? prev.gen : 0) + 1;
+            if (raw === null || raw === '') {
+                _imgStates.set(el, { status: raw === '' ? 'broken' : 'none', nw: 0, nh: 0, gen, url: '' });
+                if (raw === '') _later(() => { const s = _imgStates.get(el); if (s && s.gen === gen) _fireImg(el, 'error'); });
+                return;
+            }
+            let url;
+            try { url = new URL(raw, (globalThis.document && document.baseURI) || globalThis.location.href).href; } catch (_) { url = ''; }
+            const st = { status: 'loading', nw: 0, nh: 0, gen, url };
+            _imgStates.set(el, st);
+            const done = (ok, w, h) => {
+                const s = _imgStates.get(el);
+                if (!s || s.gen !== gen) return;
+                s.status = ok ? 'complete' : 'broken'; s.nw = w || 0; s.nh = h || 0;
+                _fireImg(el, ok ? 'load' : 'error');
+            };
+            st.promise = new Promise((res, rej) => {
+                if (!url) { _later(() => { done(false); rej(new DOMException('The source image cannot be decoded.', 'EncodingError')); }); return; }
+                globalThis.fetch(url, { credentials: 'include' }).then((r) => {
+                    const ct = (r.headers && r.headers.get && r.headers.get('content-type')) || '';
+                    if (r.status && (r.status < 200 || r.status >= 300)) throw new Error('status');
+                    return r.arrayBuffer().then((ab) => {
+                        const d = _dims(new Uint8Array(ab), ct);
+                        if (!d) throw new Error('decode');
+                        done(true, d[0], d[1]); res();
+                    });
+                }).catch(() => { done(false); rej(new DOMException('The source image cannot be decoded.', 'EncodingError')); });
+            });
+            st.promise.catch(() => {});
+        };
+        const IP = globalThis.HTMLImageElement && globalThis.HTMLImageElement.prototype;
+        if (IP) {
+            Object.defineProperty(IP, 'src', {
+                get: globalThis._maskFunction(function () {
+                    const a = this.getAttribute('src');
+                    if (a === null) return '';
+                    try { return new URL(a, (globalThis.document && document.baseURI) || globalThis.location.href).href; } catch (_) { return a; }
+                }, 'get src'),
+                set: globalThis._maskFunction(function (v) { this.setAttribute('src', v); }, 'set src'),
+                configurable: true, enumerable: true,
+            });
+            Object.defineProperty(IP, 'currentSrc', {
+                get: globalThis._maskFunction(function () { const s = _imgStates.get(this); return s && s.url || ''; }, 'get currentSrc'),
+                configurable: true, enumerable: true,
+            });
+        }
+    }
 
     if (globalThis.WebAssembly) {
         // Streaming stubs
@@ -852,6 +981,13 @@
     StorageManager.prototype.persisted = ({ persisted() { return Promise.resolve(false); } }).persisted;
     _maskFunction(StorageManager.prototype.persisted, 'persisted');
 
+    // OPFS in a (partitioned) cross-origin challenge iframe: real Chrome
+    // rejects with SecurityError.
+    StorageManager.prototype.getDirectory = ({ getDirectory() {
+        return Promise.reject(new DOMException('Storage directory access is denied.', 'SecurityError'));
+    } }).getDirectory;
+    _maskFunction(StorageManager.prototype.getDirectory, 'getDirectory');
+
     globalThis.StorageManager = StorageManager;
     const _navStorage = Object.create(StorageManager.prototype);
 
@@ -1415,9 +1551,18 @@
         _locationData.hash = String(v).startsWith('#') ? v : '#' + v;
         _locationData.href = _locationData.origin + _locationData.pathname + _locationData.search + _locationData.hash;
     });
+    // Nested browsing contexts: the embedder (iframe materialization) sets
+    // `_browser_oxide.__ancestorOrigins` to the ancestor origins, nearest
+    // first. Top-level documents keep the empty list.
     _defLoc('ancestorOrigins', () => {
-        const _ao = { length: 0, item: () => null, contains: () => false };
-        _ao[Symbol.iterator] = function*() {};
+        const _list = (_browser_oxide.__ancestorOrigins || []).map(String);
+        const _ao = {
+            length: _list.length,
+            item: (i) => (_list[i] === undefined ? null : _list[i]),
+            contains: (s) => _list.includes(String(s)),
+        };
+        _list.forEach((o, i) => { _ao[i] = o; });
+        _ao[Symbol.iterator] = function*() { yield* _list; };
         return _ao;
     });
 
@@ -1461,11 +1606,19 @@
 
     // Frame-tree globals: top/parent/frames/self all point to this window
     // window / self / frames / top / parent — self-references.
-    for (const key of ['window', 'self', 'frames', 'top', 'parent']) {
+    for (const key of ['window', 'self', 'frames']) {
         Object.defineProperty(globalThis, key, {
             value: globalThis,
             writable: false,
             configurable: false,
+            enumerable: true
+        });
+    }
+    for (const key of ['top', 'parent']) {
+        Object.defineProperty(globalThis, key, {
+            value: globalThis,
+            writable: true,
+            configurable: true,
             enumerable: true
         });
     }
@@ -1805,44 +1958,22 @@
         const _uaModel = () => _p("ua_model", "");
         const _uaWow64 = () => _p("ua_wow64", "false") === "true";
 
-        // GREASE: Chrome's brand array lists Chromium / Google Chrome /
-        // Not-A.Brand in RANDOM order per startup. Real Chrome draws from
-        // a cryptographic RNG; Date.now() shuffling was pseudo-random
-        // enough to be detected in some probes. Use crypto.getRandomValues
-        // when available, fall back to Math.random.
-        const _secureRand = (n) => {
-            try {
-                const a = new Uint32Array(1);
-                crypto.getRandomValues(a);
-                return a[0] % n;
-            } catch (_) {
-                return Math.floor(Math.random() * n);
-            }
-        };
-        const _shuffled = (arr) => {
-            const copy = arr.slice();
-            for (let i = copy.length - 1; i > 0; i--) {
-                const j = _secureRand(i + 1);
-                [copy[i], copy[j]] = [copy[j], copy[i]];
-            }
-            return copy;
-        };
-
-        // Phase 7 — real Chrome 147 GREASE entry is
-        // `{brand: "Not.A/Brand", version: "8"}`, not "24".
-        // Chrome rotates the GREASE version periodically.
-        const _makeLowBrands = () => Object.freeze(_shuffled([
-            Object.freeze({ brand: "Chromium", version: _uaBrowserMajor() }),
+        // Brand list order is NOT random per startup: Chrome derives the
+        // GREASE permutation deterministically from the major version, and
+        // `userAgentData.brands` lists brands in exactly the order of the
+        // `Sec-CH-UA` request header (`net::headers::build_sec_ch_ua`) —
+        // and identically in every frame and worker. For Chrome 147+ that is
+        // [Google Chrome, Not.A/Brand, Chromium].
+        const _makeLowBrands = () => Object.freeze([
             Object.freeze({ brand: "Google Chrome", version: _uaBrowserMajor() }),
             Object.freeze({ brand: "Not.A/Brand", version: "8" }),
-        ]).map(Object.freeze));
-        const _makeFullBrands = () => Object.freeze(_shuffled([
-            Object.freeze({ brand: "Chromium", version: _uaBrowserFull() }),
+            Object.freeze({ brand: "Chromium", version: _uaBrowserMajor() }),
+        ]);
+        const _makeFullBrands = () => Object.freeze([
             Object.freeze({ brand: "Google Chrome", version: _uaBrowserFull() }),
             Object.freeze({ brand: "Not.A/Brand", version: "8.0.0.0" }),
-        ]).map(Object.freeze));
-        // Chrome re-uses the same GREASE ordering across a userAgentData
-        // object's lifetime; only randomized once per construction.
+            Object.freeze({ brand: "Chromium", version: _uaBrowserFull() }),
+        ]);
         let _lowBrands = null, _fullBrands = null;
         const _lowCached = () => (_lowBrands ||= _makeLowBrands());
         const _fullCached = () => (_fullBrands ||= _makeFullBrands());
@@ -2442,7 +2573,7 @@
             const _fire = () => {
                 if (_PortClosed.get(port)) return;
                 try {
-                    const ev = new MessageEvent('message', { data, bubbles: false, cancelable: false });
+                    const ev = _markTrustedEv(new MessageEvent('message', { data, bubbles: false, cancelable: false }));
                     // dispatchEvent fires both addEventListener handlers AND the
                     // on-property (deno_core's EventTarget auto-promotes
                     // `onmessage`). Calling the on-property explicitly too would
@@ -3800,7 +3931,6 @@
         static LOADING = 3;
         static DONE = 4;
         open(method, url, async = true, user, password) {
-            console.log(`[XHR] open ${method} ${url}`);
             this._method = String(method || "GET").toUpperCase();
             let urlStr = String(url || "");
             if (urlStr && !urlStr.startsWith('http') && !urlStr.startsWith('data:') && !urlStr.startsWith('blob:')) {
@@ -3826,9 +3956,8 @@
             this.response = "";
             this.responseURL = "";
             try {
-                const ev = new Event("readystatechange");
-                if (typeof this.dispatchEvent === 'function') this.dispatchEvent(ev);
-                if (this.onreadystatechange) this.onreadystatechange.call(this, ev);
+                // dispatchEvent also runs the on-property handler.
+                this.dispatchEvent(_markTrustedEv(new Event("readystatechange")));
             } catch {}
         }
         setRequestHeader(name, value) {
@@ -3836,15 +3965,17 @@
         }
         overrideMimeType(mime) { this._overrideMime = String(mime); }
         send(body) {
-            console.log(`[XHR] send ${this._method} ${this._url}`);
             const xhr = this;
             if (xhr._aborted) return;
+            // UA-fired XHR events: trusted, ProgressEvent for the progress
+            // family; dispatchEvent also runs the on-property handler.
             const fireEvent = (type) => {
                 try {
-                    const ev = new Event(type);
-                    if (typeof xhr.dispatchEvent === 'function') xhr.dispatchEvent(ev);
-                    const handler = xhr['on' + type];
-                    if (typeof handler === 'function') handler.call(xhr, ev);
+                    const len = xhr.responseText ? xhr.responseText.length : 0;
+                    const ev = (type === 'readystatechange' || typeof ProgressEvent !== 'function')
+                        ? new Event(type)
+                        : new ProgressEvent(type, { lengthComputable: type !== 'loadstart' && len > 0, loaded: type === 'loadstart' ? 0 : len, total: type === 'loadstart' ? 0 : len });
+                    xhr.dispatchEvent(_markTrustedEv(ev));
                 } catch {}
             };
 
@@ -3970,6 +4101,7 @@
                     fireEvent('readystatechange');
                     xhr.responseText = await resp.text();
                     xhr.response = xhr.responseText;
+                    fireEvent('progress');
                     xhr.readyState = 4;
                     fireEvent('readystatechange');
                     fireEvent('load');
@@ -3987,9 +4119,7 @@
             this._aborted = true;
             this.readyState = 0;
             try {
-                const ev = new Event("abort");
-                if (typeof this.dispatchEvent === 'function') this.dispatchEvent(ev);
-                if (this.onabort) this.onabort.call(this, ev);
+                this.dispatchEvent(_markTrustedEv(new Event("abort")));
             } catch {}
         }
         getResponseHeader(name) {
@@ -4355,14 +4485,17 @@
                 // DataCloneError — propagate as-is (matches Chrome)
                 throw e;
             }
-            // Fire message event asynchronously
-            Promise.resolve().then(() => {
-                const event = new MessageEvent("message", {
-                    data: cloned,
-                    origin: targetOrigin || globalThis.location?.origin || "",
-                });
+            // Delivered on a later task as a trusted event whose origin is the
+            // SENDER's origin and whose source is this window (same-window
+            // postMessage).
+            const origin = globalThis.location?.origin || "";
+            const fire = () => {
+                const event = _markTrustedEv(new MessageEvent("message", {
+                    data: cloned, origin, source: globalThis, lastEventId: "", ports: [],
+                }));
                 globalThis.dispatchEvent(event);
-            });
+            };
+            (globalThis.__bgSetTimeout || globalThis.setTimeout)(fire, 0);
         }
         }).postMessage;
         _maskFunction(globalThis.postMessage, "postMessage");
@@ -5247,97 +5380,199 @@
     }
 
     // ================================================================
-    // WebRTC leak prevention — block real IP exposure via ICE candidates
+    // WebRTC: Chrome-shaped offer/ICE flow without exposing a real IP.
+    // Events go through EventTarget (addEventListener + on* handlers), state
+    // lives in a private slot behind prototype getters, the offer carries
+    // Chrome's SDP layout, and gathering yields one mDNS host candidate then
+    // the end-of-candidates null, with icegatheringstatechange transitions.
     // ================================================================
-    globalThis.RTCDataChannel = class RTCDataChannel extends EventTarget {
-        constructor() { super(); this.label = ""; this.readyState = "connecting"; this.onopen = null; this.onmessage = null; this.onerror = null; this.onclose = null; }
-        send() {}
-        close() {}
-    };
-    globalThis.RTCPeerConnection = class RTCPeerConnection extends EventTarget {
-        constructor(config) {
-            super();
-            this.localDescription = null;
-            this.remoteDescription = null;
-            this.signalingState = "stable";
-            this.iceConnectionState = "new";
-            this.iceGatheringState = "new";
-            this.connectionState = "new";
-            this.onicecandidate = null;
-            this.oniceconnectionstatechange = null;
-            this.onsignalingstatechange = null;
-            this.ondatachannel = null;
-            this.ontrack = null;
-            this._channels = [];
+    {
+        const _S = new WeakMap();
+        const _st = (o, what) => {
+            const s = _S.get(o);
+            if (!s) throw new TypeError("Illegal invocation");
+            return s;
+        };
+        const _rnd = (n, set) => {
+            const a = new Uint8Array(n); crypto.getRandomValues(a);
+            let s = ''; for (let i = 0; i < n; i++) s += set[a[i] % set.length]; return s;
+        };
+        const _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const _HEX = "0123456789abcdef";
+        const _SDP = "v=0\r\no=- {SID} 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE {MIDS}\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS\r\n";
+        const _AUDIO = "m=audio 9 UDP/TLS/RTP/SAVPF 111 63 9 0 8 13 110 126\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:{UFRAG}\r\na=ice-pwd:{PWD}\r\na=ice-options:trickle\r\na=fingerprint:sha-256 {FP}\r\na=setup:actpass\r\na=mid:{MID}\r\na=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\na=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\na=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\na=recvonly\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=rtpmap:111 opus/48000/2\r\na=rtcp-fb:111 transport-cc\r\na=fmtp:111 minptime=10;useinbandfec=1\r\na=rtpmap:63 red/48000/2\r\na=fmtp:63 111/111\r\na=rtpmap:9 G722/8000\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:13 CN/8000\r\na=rtpmap:110 telephone-event/48000\r\na=rtpmap:126 telephone-event/8000\r\n";
+        const _VIDEO = "m=video 9 UDP/TLS/RTP/SAVPF 96 97 103 104 107 108 109 114 115 116 117 118 39 40 45 46 98 99 100 101 119 120 49 50 123 124 125\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=ice-ufrag:{UFRAG}\r\na=ice-pwd:{PWD}\r\na=ice-options:trickle\r\na=fingerprint:sha-256 {FP}\r\na=setup:actpass\r\na=mid:{MID}\r\na=extmap:14 urn:ietf:params:rtp-hdrext:toffset\r\na=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\na=extmap:13 urn:3gpp:video-orientation\r\na=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\na=extmap:5 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\na=extmap:6 http://www.webrtc.org/experiments/rtp-hdrext/video-content-type\r\na=extmap:7 http://www.webrtc.org/experiments/rtp-hdrext/video-timing\r\na=extmap:8 http://www.webrtc.org/experiments/rtp-hdrext/color-space\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\na=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id\r\na=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id\r\na=recvonly\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 goog-remb\r\na=rtcp-fb:96 transport-cc\r\na=rtcp-fb:96 ccm fir\r\na=rtcp-fb:96 nack\r\na=rtcp-fb:96 nack pli\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n";
+        const _DATA = "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:{UFRAG}\r\na=ice-pwd:{PWD}\r\na=ice-options:trickle\r\na=fingerprint:sha-256 {FP}\r\na=setup:actpass\r\na=mid:{MID}\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n";
+        const _fire = (target, type, init) => {
+            const ev = init ? init : new Event(type);
+            try { target.dispatchEvent(_markTrustedEv(ev)); } catch (_) {}
+        };
+        const _IceEvent = globalThis.RTCPeerConnectionIceEvent;
+        const _mkIceEvent = (cand) => {
+            let ev;
+            try { ev = typeof _IceEvent === 'function' ? new _IceEvent('icecandidate', { candidate: cand }) : null; } catch (_) { ev = null; }
+            if (!ev) { ev = new Event('icecandidate'); Object.defineProperty(ev, 'candidate', { value: cand, enumerable: true }); }
+            return ev;
+        };
+
+        class RTCSessionDescription {
+            constructor(init) { _S.set(this, { type: init && init.type, sdp: (init && init.sdp) || '' }); }
+            get type() { return _st(this).type; }
+            get sdp() { return _st(this).sdp; }
+            toJSON() { const s = _st(this); return { type: s.type, sdp: s.sdp }; }
         }
-        createDataChannel(label, options) {
-            const ch = new RTCDataChannel();
-            ch.label = label;
-            this._channels.push(ch);
-            return ch;
+        class RTCIceCandidate {
+            constructor(init) {
+                const c = (init && init.candidate) || '';
+                const m = /^candidate:(\S+) (\d) (\S+) (\d+) (\S+) (\d+) typ (\S+)/.exec(c) || [];
+                _S.set(this, {
+                    candidate: c, sdpMid: init && init.sdpMid != null ? String(init.sdpMid) : null,
+                    sdpMLineIndex: init && init.sdpMLineIndex != null ? init.sdpMLineIndex : null,
+                    usernameFragment: (/ufrag (\S+)/.exec(c) || [])[1] || null,
+                    foundation: m[1] || null, component: m[2] === '1' ? 'rtp' : (m[2] ? 'rtcp' : null),
+                    protocol: m[3] || null, priority: m[4] ? +m[4] : null, address: m[5] || null,
+                    port: m[6] ? +m[6] : null, type: m[7] || null,
+                });
+            }
+            toJSON() { const s = _st(this); return { candidate: s.candidate, sdpMid: s.sdpMid, sdpMLineIndex: s.sdpMLineIndex, usernameFragment: s.usernameFragment }; }
         }
-        createOffer() {
-            return Promise.resolve({ type: "offer", sdp: "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n" });
+        for (const k of ['candidate', 'sdpMid', 'sdpMLineIndex', 'usernameFragment', 'foundation', 'component', 'protocol', 'priority', 'address', 'port', 'type']) {
+            Object.defineProperty(RTCIceCandidate.prototype, k, { get: _maskFunction(function () { return _st(this)[k]; }, 'get ' + k), configurable: true, enumerable: true });
         }
-        createAnswer() {
-            return Promise.resolve({ type: "answer", sdp: "v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n" });
+        for (const k of ['relatedAddress', 'relatedPort', 'tcpType']) {
+            Object.defineProperty(RTCIceCandidate.prototype, k, { get: _maskFunction(function () { _st(this); return null; }, 'get ' + k), configurable: true, enumerable: true });
         }
-        setLocalDescription(desc) {
-            this.localDescription = desc;
-            // Real Chrome (since 2019, mDNS-anonymized) emits an mDNS host
-            // candidate followed by `null` to signal gathering complete.
-            // Returning ONLY `{candidate: null}` is itself a tell — every
-            // legitimate Chrome session yields at least one mDNS host.
-            // The `<uuid>.local` form is privacy-preserving (no real IP).
-            // Some fingerprint scripts probe candidate
-            // length; one mDNS host closes the parity gap without leaking.
-            const _hex = (n) => Math.floor(Math.random() * 16).toString(16);
-            const _uuid4 = () => {
-                let s = '';
-                for (let i = 0; i < 36; i++) {
-                    if (i === 8 || i === 13 || i === 18 || i === 23) s += '-';
-                    else if (i === 14) s += '4';
-                    else if (i === 19) s += (8 + Math.floor(Math.random() * 4)).toString(16);
-                    else s += _hex();
-                }
-                return s;
-            };
-            const mdnsHost = _uuid4() + '.local';
-            const foundation = String(Math.floor(Math.random() * 4_000_000_000));
-            const candidate = `candidate:${foundation} 1 udp 2113937151 ${mdnsHost} ${1024 + Math.floor(Math.random() * 60000)} typ host generation 0 network-cost 999`;
-            const iceCandidate = new globalThis.RTCIceCandidate({
-                candidate, sdpMid: '0', sdpMLineIndex: 0,
+
+        class RTCDataChannel extends EventTarget {
+            constructor() { super(); throw new TypeError("Illegal constructor"); }
+            send() { throw new DOMException("Failed to execute 'send' on 'RTCDataChannel': RTCDataChannel.readyState is not 'open'", 'InvalidStateError'); }
+            close() { const s = _st(this); s.readyState = 'closed'; }
+        }
+        for (const k of ['label', 'ordered', 'maxPacketLifeTime', 'maxRetransmits', 'protocol', 'negotiated', 'id', 'readyState', 'bufferedAmount', 'bufferedAmountLowThreshold', 'binaryType']) {
+            Object.defineProperty(RTCDataChannel.prototype, k, { get: _maskFunction(function () { return _st(this)[k]; }, 'get ' + k), configurable: true, enumerable: true });
+        }
+        const _mkChannel = (label, opts) => {
+            const ch = Object.create(RTCDataChannel.prototype);
+            _S.set(ch, {
+                label: String(label === undefined ? '' : label), ordered: !(opts && opts.ordered === false),
+                maxPacketLifeTime: opts && opts.maxPacketLifeTime != null ? opts.maxPacketLifeTime : null,
+                maxRetransmits: opts && opts.maxRetransmits != null ? opts.maxRetransmits : null,
+                protocol: (opts && opts.protocol) || '', negotiated: !!(opts && opts.negotiated),
+                id: opts && opts.id != null ? opts.id : null, readyState: 'connecting',
+                bufferedAmount: 0, bufferedAmountLowThreshold: 0, binaryType: 'arraybuffer',
             });
-            setTimeout(() => {
-                if (this.onicecandidate) this.onicecandidate({ candidate: iceCandidate });
-                setTimeout(() => {
-                    if (this.onicecandidate) this.onicecandidate({ candidate: null });
-                    this.iceGatheringState = "complete";
-                }, 12);
-            }, 8);
-            return Promise.resolve();
+            return ch;
+        };
+
+        class RTCPeerConnection extends EventTarget {
+            constructor(config) {
+                super();
+                _S.set(this, {
+                    config: config || {}, sig: 'stable', igs: 'new', ice: 'new', conn: 'new',
+                    ld: null, rd: null, dcs: 0, closed: false, ufrag: _rnd(4, _B64), pwd: _rnd(24, _B64),
+                    fp: Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => ('0' + b.toString(16).toUpperCase()).slice(-2)).join(':'),
+                    sid: String(1 + (crypto.getRandomValues(new Uint8Array(1))[0] % 9)) + _rnd(18, '0123456789'),
+                });
+            }
+            createDataChannel(label, opts) {
+                const s = _st(this);
+                if (s.closed) throw new DOMException("Failed to execute 'createDataChannel' on 'RTCPeerConnection': The RTCPeerConnection's signalingState is 'closed'.", 'InvalidStateError');
+                s.dcs++;
+                if (s.dcs === 1) setTimeout(() => _fire(this, 'negotiationneeded'), 0);
+                return _mkChannel(label, opts);
+            }
+            createOffer(opts) {
+                const s = _st(this);
+                if (s.closed) return Promise.reject(new DOMException("Failed to execute 'createOffer' on 'RTCPeerConnection': The RTCPeerConnection's signalingState is 'closed'.", 'InvalidStateError'));
+                const parts = [];
+                if (opts && opts.offerToReceiveAudio) parts.push(_AUDIO);
+                if (opts && opts.offerToReceiveVideo) parts.push(_VIDEO);
+                if (s.dcs > 0) parts.push(_DATA);
+                const mids = parts.map((_, i) => String(i));
+                let sdp = _SDP.replace('{SID}', s.sid).replace('{MIDS}', mids.join(' '));
+                if (!parts.length) sdp = sdp.replace('a=group:BUNDLE \r\n', '');
+                parts.forEach((p, i) => { sdp += p.split('{MID}').join(String(i)); });
+                sdp = sdp.split('{UFRAG}').join(s.ufrag).split('{PWD}').join(s.pwd).split('{FP}').join(s.fp);
+                return new Promise((res) => setTimeout(() => res(new RTCSessionDescription({ type: 'offer', sdp })), 2));
+            }
+            createAnswer() {
+                return Promise.reject(new DOMException("Failed to execute 'createAnswer' on 'RTCPeerConnection': PeerConnection cannot create an answer in a state other than have-remote-offer or have-local-pranswer.", 'InvalidStateError'));
+            }
+            setLocalDescription(desc) {
+                const s = _st(this);
+                return new Promise((res) => setTimeout(() => {
+                    s.ld = new RTCSessionDescription(desc || { type: 'offer', sdp: '' });
+                    s.sig = 'have-local-offer';
+                    _fire(this, 'signalingstatechange');
+                    res();
+                    const mids = ((desc && desc.sdp) || '').match(/a=mid:\S+/g) || ['a=mid:0'];
+                    setTimeout(() => {
+                        if (s.closed) return;
+                        s.igs = 'gathering';
+                        _fire(this, 'icegatheringstatechange');
+                        const host = crypto.randomUUID() + '.local';
+                        const port = 49152 + (crypto.getRandomValues(new Uint16Array(1))[0] % 16383);
+                        const found = String(crypto.getRandomValues(new Uint32Array(1))[0]);
+                        mids.forEach((m, i) => {
+                            const cand = new RTCIceCandidate({
+                                candidate: `candidate:${found} 1 udp 2113937151 ${host} ${port} typ host generation 0 ufrag ${s.ufrag} network-cost 999`,
+                                sdpMid: m.slice(6), sdpMLineIndex: i,
+                            });
+                            _fire(this, 'icecandidate', _mkIceEvent(cand));
+                        });
+                        setTimeout(() => {
+                            if (s.closed) return;
+                            s.igs = 'complete';
+                            _fire(this, 'icegatheringstatechange');
+                            _fire(this, 'icecandidate', _mkIceEvent(null));
+                        }, 40);
+                    }, 5);
+                }, 2));
+            }
+            setRemoteDescription(desc) { const s = _st(this); s.rd = new RTCSessionDescription(desc); return Promise.resolve(); }
+            addIceCandidate() { return Promise.resolve(); }
+            addTrack() { return {}; }
+            removeTrack() {}
+            getStats() { return Promise.resolve(new Map()); }
+            getSenders() { return []; }
+            getReceivers() { return []; }
+            getTransceivers() { return []; }
+            getConfiguration() {
+                const c = _st(this).config;
+                return { iceServers: c.iceServers || [], iceTransportPolicy: 'all', bundlePolicy: 'balanced', rtcpMuxPolicy: 'require', iceCandidatePoolSize: c.iceCandidatePoolSize || 0 };
+            }
+            setConfiguration() {}
+            restartIce() {}
+            close() {
+                const s = _st(this);
+                s.closed = true; s.sig = 'closed'; s.ice = 'closed'; s.conn = 'closed';
+            }
         }
-        setRemoteDescription(desc) { this.remoteDescription = desc; return Promise.resolve(); }
-        addIceCandidate(c) { return Promise.resolve(); }
-        addTrack() { return { track: null }; }
-        addStream() {}
-        removeTrack() {}
-        getStats() { return Promise.resolve(new Map()); }
-        getSenders() { return []; }
-        getReceivers() { return []; }
-        getTransceivers() { return []; }
-        close() {
-            this.signalingState = "closed";
-            this.iceConnectionState = "closed";
-            this.connectionState = "closed";
+        const _getters = {
+            localDescription: (s) => s.ld, currentLocalDescription: (s) => (s.sig === 'stable' ? s.ld : null),
+            pendingLocalDescription: (s) => (s.sig === 'have-local-offer' ? s.ld : null),
+            remoteDescription: (s) => s.rd, currentRemoteDescription: () => null, pendingRemoteDescription: () => null,
+            signalingState: (s) => s.sig, iceGatheringState: (s) => s.igs, iceConnectionState: (s) => s.ice,
+            connectionState: (s) => s.conn, canTrickleIceCandidates: () => null, sctp: () => null,
+        };
+        for (const k of Object.keys(_getters)) {
+            const g = _getters[k];
+            Object.defineProperty(RTCPeerConnection.prototype, k, { get: _maskFunction(function () { return g(_st(this)); }, 'get ' + k), configurable: true, enumerable: true });
         }
-        addEventListener() {}
-        removeEventListener() {}
-    };
-    globalThis.RTCPeerConnection.generateCertificate = () => Promise.resolve({});
-    globalThis.webkitRTCPeerConnection = globalThis.RTCPeerConnection;
-    globalThis.RTCSessionDescription = class RTCSessionDescription { constructor(d) { this.type = d?.type; this.sdp = d?.sdp; } };
-    globalThis.RTCIceCandidate = class RTCIceCandidate { constructor(c) { this.candidate = c?.candidate || ""; this.sdpMid = c?.sdpMid; this.sdpMLineIndex = c?.sdpMLineIndex; } };
+        _maskAsNative(RTCPeerConnection.prototype, 'createDataChannel', 'createOffer', 'createAnswer', 'setLocalDescription',
+            'setRemoteDescription', 'addIceCandidate', 'addTrack', 'removeTrack', 'getStats', 'getSenders', 'getReceivers',
+            'getTransceivers', 'getConfiguration', 'setConfiguration', 'restartIce', 'close');
+        _maskAsNative(RTCSessionDescription.prototype, 'type', 'sdp', 'toJSON');
+        _maskAsNative(RTCIceCandidate.prototype, 'toJSON');
+        _maskAsNative(RTCDataChannel.prototype, 'send', 'close');
+        RTCPeerConnection.generateCertificate = _maskFunction(function generateCertificate() { return Promise.resolve({}); }, 'generateCertificate');
+        for (const C of [RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCDataChannel]) {
+            _maskFunction(C, C.name);
+            Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name, configurable: true });
+            Object.defineProperty(globalThis, C.name, { value: C, writable: true, configurable: true, enumerable: false });
+        }
+        Object.defineProperty(globalThis, 'webkitRTCPeerConnection', { value: RTCPeerConnection, writable: true, configurable: true, enumerable: false });
+    }
 
     // ================================================================
     // Font enumeration spoofing — return OS-appropriate fonts
@@ -6281,41 +6516,132 @@
 
     // ================================================================
     // Trusted Types API (Chrome 83+)
-    // Some scripts and CSP policies check window.trustedTypes presence.
+    // Chrome shape: illegal-constructor interfaces, the wrapped string in an
+    // internal slot (WeakMap here), toString/toJSON on the prototypes,
+    // TrustedTypePolicy methods + `name` getter on its prototype, and the
+    // factory's members on TrustedTypePolicyFactory.prototype.
+    // `eval(trustedScript)` compiles the wrapped string, as Blink does via
+    // V8's code-like objects (the Turnstile VM defines helpers this way).
     // ================================================================
-    if (!globalThis.trustedTypes) {
-        const _ttPolicies = new Map();
-        const _TrustedHTML = function TrustedHTML(v) { this._v = v; };
-        _TrustedHTML.prototype.toString = function() { return this._v; };
-        const _TrustedScript = function TrustedScript(v) { this._v = v; };
-        _TrustedScript.prototype.toString = function() { return this._v; };
-        const _TrustedScriptURL = function TrustedScriptURL(v) { this._v = v; };
-        _TrustedScriptURL.prototype.toString = function() { return this._v; };
-        globalThis.trustedTypes = {
-            createPolicy(name, rules) {
-                const p = {
-                    name,
-                    createHTML: (s) => typeof rules.createHTML === 'function' ? new _TrustedHTML(rules.createHTML(s)) : new _TrustedHTML(s),
-                    createScript: (s) => typeof rules.createScript === 'function' ? new _TrustedScript(rules.createScript(s)) : new _TrustedScript(s),
-                    createScriptURL: (s) => typeof rules.createScriptURL === 'function' ? new _TrustedScriptURL(rules.createScriptURL(s)) : new _TrustedScriptURL(s),
-                };
-                _ttPolicies.set(name, p);
-                if (name === 'default') globalThis.trustedTypes.defaultPolicy = p;
+    (function () {
+        const _mk = (name) => {
+            let C = globalThis[name];
+            if (typeof C !== 'function') {
+                C = function () { throw new TypeError('Illegal constructor'); };
+                Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+            }
+            _maskFunction(C, name);
+            Object.defineProperty(globalThis, name, { value: C, writable: true, configurable: true, enumerable: false });
+            return C;
+        };
+        const _TrustedHTML = _mk('TrustedHTML');
+        const _TrustedScript = _mk('TrustedScript');
+        const _TrustedScriptURL = _mk('TrustedScriptURL');
+        const _TrustedTypePolicy = _mk('TrustedTypePolicy');
+        const _TrustedTypePolicyFactory = _mk('TrustedTypePolicyFactory');
+        const _val = new WeakMap();
+        const _wrap = (C, s) => { const o = Object.create(C.prototype); _val.set(o, String(s)); return o; };
+        const _unwrap = (C, o, method) => {
+            if (!_val.has(o) || !(o instanceof C)) {
+                throw new TypeError("Failed to execute '" + method + "' on '" + C.name + "': Illegal invocation");
+            }
+            return _val.get(o);
+        };
+        for (const C of [_TrustedHTML, _TrustedScript, _TrustedScriptURL]) {
+            const P = C.prototype;
+            const methods = {
+                toString() { return _unwrap(C, this, 'toString'); },
+                toJSON() { return _unwrap(C, this, 'toJSON'); },
+            };
+            for (const k of ['toString', 'toJSON']) {
+                Object.defineProperty(P, k, { value: _maskFunction(methods[k], k), writable: true, configurable: true, enumerable: true });
+            }
+        }
+        const _policyName = new WeakMap();
+        const _policyRules = new WeakMap();
+        const _create = (kind, C) => ({
+            [kind](input, ...args) {
+                const rules = _policyRules.get(this);
+                if (!rules) throw new TypeError("Failed to execute '" + kind + "' on 'TrustedTypePolicy': Illegal invocation");
+                const cb = rules[kind];
+                if (typeof cb !== 'function') {
+                    throw new TypeError("Failed to execute '" + kind + "' on 'TrustedTypePolicy': Policy " + _policyName.get(this) + "'s TrustedTypePolicyOptions did not specify a '" + kind + "' member.");
+                }
+                const r = cb(String(input), ...args);
+                return _wrap(C, r == null ? '' : r);
+            },
+        })[kind];
+        const PP = _TrustedTypePolicy.prototype;
+        Object.defineProperty(PP, 'name', { get: _maskFunction(function () { return _policyName.get(this); }, 'get name'), configurable: true, enumerable: true });
+        for (const [k, C] of [['createHTML', _TrustedHTML], ['createScript', _TrustedScript], ['createScriptURL', _TrustedScriptURL]]) {
+            Object.defineProperty(PP, k, { value: _maskFunction(_create(k, C), k), writable: true, configurable: true, enumerable: true });
+        }
+        let _defaultPolicy = null;
+        const _names = new Set();
+        const _emptyHTML = _wrap(_TrustedHTML, '');
+        const _emptyScript = _wrap(_TrustedScript, '');
+        const FP = _TrustedTypePolicyFactory.prototype;
+        const fm = {
+            createPolicy(name, options) {
+                name = String(name);
+                if (name === 'default' && _names.has('default')) {
+                    throw new TypeError("Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Policy with name \"default\" already exists.");
+                }
+                const p = Object.create(PP);
+                _policyName.set(p, name);
+                const o = options || {};
+                _policyRules.set(p, { createHTML: o.createHTML, createScript: o.createScript, createScriptURL: o.createScriptURL });
+                _names.add(name);
+                if (name === 'default') _defaultPolicy = p;
                 return p;
             },
-            isHTML(v) { return v instanceof _TrustedHTML; },
-            isScript(v) { return v instanceof _TrustedScript; },
-            isScriptURL(v) { return v instanceof _TrustedScriptURL; },
+            isHTML(v) { return _val.has(v) && v instanceof _TrustedHTML; },
+            isScript(v) { return _val.has(v) && v instanceof _TrustedScript; },
+            isScriptURL(v) { return _val.has(v) && v instanceof _TrustedScriptURL; },
             getAttributeType() { return null; },
             getPropertyType() { return null; },
-            defaultPolicy: null,
-            emptyHTML: new _TrustedHTML(''),
-            emptyScript: new _TrustedScript(''),
         };
-        globalThis.TrustedHTML = _TrustedHTML;
-        globalThis.TrustedScript = _TrustedScript;
-        globalThis.TrustedScriptURL = _TrustedScriptURL;
-        _maskAsNative(globalThis.trustedTypes, 'createPolicy', 'isHTML', 'isScript', 'isScriptURL', 'getAttributeType', 'getPropertyType');
+        for (const k of Object.keys(fm)) {
+            Object.defineProperty(FP, k, { value: _maskFunction(fm[k], k), writable: true, configurable: true, enumerable: true });
+        }
+        const getters = {
+            emptyHTML() { return _emptyHTML; },
+            emptyScript() { return _emptyScript; },
+            defaultPolicy() { return _defaultPolicy; },
+        };
+        for (const k of Object.keys(getters)) {
+            Object.defineProperty(FP, k, { get: _maskFunction(getters[k], 'get ' + k), configurable: true, enumerable: true });
+        }
+        const factory = Object.create(FP);
+        Object.defineProperty(globalThis, 'trustedTypes', {
+            get: _maskFunction(function trustedTypes() { return factory; }, 'get trustedTypes'),
+            set: undefined,
+            configurable: true,
+            enumerable: true,
+        });
+        // eval(TrustedScript): compile the wrapped source (indirect eval, as
+        // every non-syntactic call is). Strings pass through unchanged.
+        const _origEval = globalThis.eval;
+        const _eval = ({ eval(x) {
+            return _origEval(_val.has(x) && x instanceof _TrustedScript ? _val.get(x) : x);
+        } }).eval;
+        _maskFunction(_eval, 'eval');
+        Object.defineProperty(globalThis, 'eval', { value: _eval, writable: true, configurable: true, enumerable: false });
+    })();
+
+    // Built-in AI interfaces (Chrome 138+): static availability()/create().
+    // No on-device model here → "unavailable"; create() rejects like Chrome.
+    for (const _ai of ['Summarizer', 'LanguageDetector', 'Translator', 'Writer', 'Rewriter', 'Proofreader', 'LanguageModel']) {
+        const C = globalThis[_ai];
+        if (typeof C !== 'function') continue;
+        const statics = {
+            availability() { return Promise.resolve('unavailable'); },
+            create() { return Promise.reject(new DOMException('The model is not available.', 'NotSupportedError')); },
+        };
+        for (const k of ['availability', 'create']) {
+            if (Object.prototype.hasOwnProperty.call(C, k)) continue;
+            Object.defineProperty(C, k, { value: _maskFunction(statics[k], k), writable: true, configurable: true, enumerable: true });
+        }
     }
 
     // ================================================================
@@ -7098,4 +7424,88 @@
         configurable: true,
         enumerable: false,
     });
+
+    // Interface-shape parity for singleton platform objects. Chrome keeps
+    // every operation and attribute on the interface prototype; engines read
+    // them from there (`NavigatorUAData.prototype.getHighEntropyValues.call(
+    // navigator.userAgentData)`). Several singletons here were built with own
+    // members (or as plain objects), so move each own function/accessor onto
+    // the interface prototype behind a per-instance dispatch, and give plain
+    // singletons their interface prototype.
+    (function hoistSingletonMembers() {
+        const impls = new WeakMap();
+        const hoist = (obj, ifaceName) => {
+            if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return;
+            const C = globalThis[ifaceName];
+            if (typeof C !== 'function' || !C.prototype) return;
+            const P = C.prototype;
+            if (Object.getPrototypeOf(obj) === Object.prototype) {
+                try { Object.setPrototypeOf(obj, P); } catch (_) { return; }
+            }
+            if (!(obj instanceof C)) return;
+            let table = impls.get(obj);
+            if (!table) { table = Object.create(null); impls.set(obj, table); }
+            for (const k of Object.getOwnPropertyNames(obj)) {
+                if (k === 'constructor' || Object.prototype.hasOwnProperty.call(P, k)) continue;
+                const d = Object.getOwnPropertyDescriptor(obj, k);
+                if (!d || !d.configurable) continue;
+                if (typeof d.value === 'function') {
+                    table[k] = d.value;
+                    const len = d.value.length;
+                    const m = ({ [k](...args) {
+                        const t = impls.get(this);
+                        const f = t && t[k];
+                        if (!f) throw new TypeError("Illegal invocation");
+                        return f.apply(this, args);
+                    } })[k];
+                    try { Object.defineProperty(m, 'length', { value: len, configurable: true }); } catch (_) {}
+                    Object.defineProperty(P, k, { value: _maskFunction(m, k), writable: true, configurable: true, enumerable: true });
+                    delete obj[k];
+                } else if (d.get) {
+                    table['get ' + k] = d.get;
+                    const g = function () {
+                        const t = impls.get(this);
+                        const f = t && t['get ' + k];
+                        if (!f) throw new TypeError("Illegal invocation");
+                        return f.call(this);
+                    };
+                    Object.defineProperty(P, k, { get: _maskFunction(g, 'get ' + k), set: undefined, configurable: true, enumerable: true });
+                    delete obj[k];
+                }
+            }
+        };
+        const nav = globalThis.navigator;
+        const navMap = {
+            userAgentData: 'NavigatorUAData', mediaDevices: 'MediaDevices', gpu: 'GPU', permissions: 'Permissions',
+            storage: 'StorageManager', connection: 'NetworkInformation', keyboard: 'Keyboard',
+            mediaCapabilities: 'MediaCapabilities', clipboard: 'Clipboard', credentials: 'CredentialsContainer',
+            locks: 'LockManager', serviceWorker: 'ServiceWorkerContainer', scheduling: 'Scheduling',
+            userActivation: 'UserActivation', geolocation: 'Geolocation', usb: 'USB', hid: 'HID', serial: 'Serial',
+            bluetooth: 'Bluetooth', xr: 'XRSystem', wakeLock: 'WakeLock', virtualKeyboard: 'VirtualKeyboard',
+            ink: 'Ink', login: 'NavigatorLogin', devicePosture: 'DevicePosture', presentation: 'Presentation',
+            mediaSession: 'MediaSession', managed: 'NavigatorManagedData', windowControlsOverlay: 'WindowControlsOverlay',
+            storageBuckets: 'StorageBucketManager', webkitTemporaryStorage: 'DeprecatedStorageQuota',
+            webkitPersistentStorage: 'DeprecatedStorageQuota', protectedAudience: 'ProtectedAudience',
+        };
+        for (const k of Object.keys(navMap)) {
+            let v; try { v = nav && nav[k]; } catch (_) { continue; }
+            try { hoist(v, navMap[k]); } catch (_) {}
+        }
+        const winMap = [
+            [() => globalThis.document && globalThis.document.fonts, 'FontFaceSet'],
+            [() => globalThis.screen, 'Screen'], [() => globalThis.screen && globalThis.screen.orientation, 'ScreenOrientation'],
+            [() => globalThis.visualViewport, 'VisualViewport'], [() => globalThis.speechSynthesis, 'SpeechSynthesis'],
+            [() => globalThis.scheduler, 'Scheduler'], [() => globalThis.crypto, 'Crypto'],
+            [() => globalThis.crypto && globalThis.crypto.subtle, 'SubtleCrypto'], [() => globalThis.performance, 'Performance'],
+            [() => globalThis.cookieStore, 'CookieStore'], [() => globalThis.caches, 'CacheStorage'],
+            [() => globalThis.indexedDB, 'IDBFactory'], [() => globalThis.styleMedia, 'StyleMedia'],
+            [() => globalThis.external, 'External'], [() => globalThis.launchQueue, 'LaunchQueue'],
+            [() => globalThis.sharedStorage, 'SharedStorage'], [() => globalThis.documentPictureInPicture, 'DocumentPictureInPicture'],
+            [() => globalThis.viewport, 'Viewport'], [() => globalThis.navigation, 'Navigation'],
+        ];
+        for (const [get, name] of winMap) {
+            let v; try { v = get(); } catch (_) { continue; }
+            try { hoist(v, name); } catch (_) {}
+        }
+    })();
 })(globalThis);

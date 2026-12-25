@@ -129,6 +129,18 @@ impl LayoutEngine {
         self.taffy_position(node_id).0
     }
 
+    /// Content-box `(width, height)` of a node — its border box minus
+    /// borders and padding. For an `<iframe>` this is the nested browsing
+    /// context's viewport size. `None` if the node generates no box.
+    pub fn content_box_size(&mut self, dom: &Dom, node_id: NodeId) -> Option<(f64, f64)> {
+        self.ensure_computed(dom);
+        let id = self.dom_to_taffy.get(&node_id.to_raw())?;
+        let l = self.tree.layout(*id).ok()?;
+        let w = l.size.width - l.border.left - l.border.right - l.padding.left - l.padding.right;
+        let h = l.size.height - l.border.top - l.border.bottom - l.padding.top - l.padding.bottom;
+        Some((f64::from(w.max(0.0)), f64::from(h.max(0.0))))
+    }
+
     // --- Internal ---
 
     /// Build a taffy subtree rooted at `root`. Iterative post-order DFS:
@@ -168,7 +180,7 @@ impl LayoutEngine {
                     // Schedule Finish first so it pops after all children.
                     stack.push(Work::Finish(node_id));
                     // Push children in reverse for document order on pop.
-                    let kids = dom.children(node_id);
+                    let kids = rendered_children(dom, node_id);
                     for c in kids.into_iter().rev() {
                         stack.push(Work::Visit(c));
                     }
@@ -193,8 +205,7 @@ impl LayoutEngine {
         // Collect already-built children's taffy IDs in document order.
         // Children that returned None (e.g. display:none, unsupported node
         // type) are absent from dom_to_taffy and naturally filtered out.
-        let children: Vec<taffy::NodeId> = dom
-            .children(node_id)
+        let children: Vec<taffy::NodeId> = rendered_children(dom, node_id)
             .into_iter()
             .filter_map(|cid| self.dom_to_taffy.get(&cid.to_raw()).copied())
             .collect();
@@ -215,13 +226,12 @@ impl LayoutEngine {
                 }
             }
             NodeData::Element(elem) => {
-                let computed = ComputedStyle::resolve(&HashMap::new(), None);
-                let inline_style = self.parse_inline_style(elem);
-                let computed = if !inline_style.is_empty() {
-                    ComputedStyle::resolve(&inline_style, None)
-                } else {
-                    computed
-                };
+                // UA-stylesheet defaults first, then the style attribute on top.
+                let mut cascaded = Self::parse_declarations(&ua_declarations(elem));
+                if let Some(attr) = elem.attrs.iter().find(|a| a.name.local == "style") {
+                    cascaded.extend(Self::parse_declarations(&attr.value));
+                }
+                let computed = ComputedStyle::resolve(&cascaded, None);
                 if let Some(CssValue::Display(Display::None)) = computed.get(&PropertyId::Display) {
                     return;
                 }
@@ -252,21 +262,15 @@ impl LayoutEngine {
         self.dom_to_taffy.insert(node_id.to_raw(), taffy_id);
     }
 
-    fn parse_inline_style(
-        &self,
-        elem: &crate::dom::node::ElementData,
-    ) -> HashMap<PropertyId, CssValue> {
+    fn parse_declarations(css: &str) -> HashMap<PropertyId, CssValue> {
         let mut map = HashMap::new();
-        let style_attr = elem.attrs.iter().find(|a| a.name.local == "style");
-        if let Some(attr) = style_attr {
-            let (decls, _) = crate::css_parser::parse_declaration_list(&attr.value);
-            for decl in &decls {
-                if let Ok(props) =
-                    crate::css_values::parse_property(decl.name, &decl.value, decl.important)
-                {
-                    for prop in props {
-                        map.insert(prop.property, prop.value);
-                    }
+        let (decls, _) = crate::css_parser::parse_declaration_list(css);
+        for decl in &decls {
+            if let Ok(props) =
+                crate::css_values::parse_property(decl.name, &decl.value, decl.important)
+            {
+                for prop in props {
+                    map.insert(prop.property, prop.value);
                 }
             }
         }
@@ -321,53 +325,146 @@ impl LayoutEngine {
     }
 }
 
+/// Children that generate boxes under `node` in the flat (composed) tree:
+/// a shadow host renders its shadow tree in place of its light children
+/// (slot assignment is not modelled).
+fn rendered_children(dom: &Dom, node: NodeId) -> Vec<NodeId> {
+    match dom.get(node).and_then(|n| n.as_element()).and_then(|e| e.shadow_root) {
+        Some(shadow) => dom.children(shadow),
+        None => dom.children(node),
+    }
+}
+
+/// The subset of the HTML UA stylesheet (HTML §15 "Rendering") and
+/// presentational hints that affect box geometry, as declaration text for
+/// `elem`. Replaced elements get their default object size (300×150) and
+/// `width`/`height` attribute hints.
+fn ua_declarations(elem: &crate::dom::node::ElementData) -> String {
+    let tag = elem.name.local.to_ascii_lowercase();
+    let attr = |name: &str| {
+        elem.attrs
+            .iter()
+            .find(|a| a.name.local.eq_ignore_ascii_case(name))
+            .map(|a| a.value.trim())
+    };
+    if attr("hidden").is_some() {
+        return "display: none".to_string();
+    }
+    let mut css = String::new();
+    match tag.as_str() {
+        "head" | "script" | "style" | "title" | "meta" | "link" | "template" | "noscript"
+        | "base" => return "display: none".to_string(),
+        "body" => css.push_str("margin: 8px;"),
+        "iframe" => css.push_str("border: 2px inset; width: 300px; height: 150px;"),
+        "canvas" | "video" | "embed" | "object" => css.push_str("width: 300px; height: 150px;"),
+        _ => {}
+    }
+    if matches!(tag.as_str(), "iframe" | "canvas" | "video" | "embed" | "object" | "img") {
+        for dim in ["width", "height"] {
+            if let Some(v) = attr(dim).and_then(dimension_hint) {
+                css.push_str(&format!("{dim}: {v};"));
+            }
+        }
+    }
+    css
+}
+
+/// HTML "maps to the dimension property": a non-negative number (px) or
+/// percentage, parsed leniently from the leading digits as browsers do.
+fn dimension_hint(value: &str) -> Option<String> {
+    let end = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(value.len());
+    let n: f64 = value[..end].parse().ok()?;
+    Some(if value[end..].starts_with('%') {
+        format!("{n}%")
+    } else {
+        format!("{n}px")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dom::node::{Attribute, QualName};
 
-    fn make_dom_with_styled_div(style: &str) -> Dom {
+    fn make_dom_with_child(tag: &str, attrs: &[(&str, &str)]) -> Dom {
         let mut dom = Dom::new();
         let html = dom.create_element(QualName::new("html"), vec![]);
         dom.append_child(NodeId::DOCUMENT, html);
         let body = dom.create_element(QualName::new("body"), vec![]);
         dom.append_child(html, body);
-        let div = dom.create_element(
-            QualName::new("div"),
-            vec![Attribute {
-                name: QualName::new("style"),
-                value: style.to_string(),
-            }],
-        );
-        dom.append_child(body, div);
+        let attrs = attrs
+            .iter()
+            .map(|&(k, v)| Attribute {
+                name: QualName::new(k),
+                value: v.to_string(),
+            })
+            .collect();
+        let child = dom.create_element(QualName::new(tag), attrs);
+        dom.append_child(body, child);
         dom
+    }
+
+    fn make_dom_with_styled_div(style: &str) -> Dom {
+        make_dom_with_child("div", &[("style", style)])
+    }
+
+    /// Border-box `(x, y, width, height)` of the single body child.
+    fn child_rect(dom: &Dom) -> (f64, f64, f64, f64) {
+        let mut engine = LayoutEngine::new(Viewport::new(1000.0, 800.0));
+        let html = dom.child_elements(NodeId::DOCUMENT)[0];
+        let body = dom.child_elements(html)[0];
+        let el = dom.child_elements(body)[0];
+        let r = engine.get_bounding_rect(dom, el);
+        (r.x, r.y, r.width, r.height)
     }
 
     #[test]
     fn layout_basic_div() {
+        // Content-box size exactly; no phantom `medium` border (initial
+        // border-style is none), inside body's 8px UA margin.
         let dom = make_dom_with_styled_div("width: 200px; height: 100px");
-        let viewport = Viewport::new(1920.0, 1080.0);
-        let mut engine = LayoutEngine::new(viewport);
-        engine.compute(&dom);
+        assert_eq!(child_rect(&dom), (8.0, 8.0, 200.0, 100.0));
+    }
 
-        // Find the div (it's the child of body, which is child of html, which is child of document)
-        let html = dom.child_elements(NodeId::DOCUMENT)[0];
-        let body = dom.child_elements(html)[0];
-        let div = dom.child_elements(body)[0];
+    #[test]
+    fn border_width_applies_only_with_visible_style() {
+        let w = |style: &str| child_rect(&make_dom_with_styled_div(style)).2;
+        assert_eq!(w("width: 100px; border: 2px solid red"), 104.0);
+        assert_eq!(w("width: 100px; border-width: 5px"), 100.0, "style none ⇒ no border");
+        assert_eq!(w("width: 100px; border: 4px solid; border-style: none"), 100.0);
+        assert_eq!(w("width: 100px; border-left: 3px dashed"), 103.0);
+        assert_eq!(w("width: 100px; border: solid"), 106.0, "omitted width ⇒ medium");
+    }
 
-        let rect = engine.get_bounding_rect(&dom, div);
-        // Width includes border (default 3px medium border on each side)
-        // Content: 200px + border: 3+3 = 206px (content-box)
-        assert!(
-            rect.width >= 200.0,
-            "width should be >= 200, got {}",
-            rect.width
-        );
-        assert!(
-            rect.height >= 100.0,
-            "height should be >= 100, got {}",
-            rect.height
-        );
+    #[test]
+    fn replaced_elements_get_ua_size_border_and_attribute_hints() {
+        // iframe: 300×150 default object size + 2px inset UA border.
+        let (_, _, w, h) = child_rect(&make_dom_with_child("iframe", &[]));
+        assert_eq!((w, h), (304.0, 154.0));
+        let (_, _, w, h) = child_rect(&make_dom_with_child(
+            "iframe",
+            &[("style", "border: none; width: 0; height: 0; position: absolute")],
+        ));
+        assert_eq!((w, h), (0.0, 0.0));
+        let (_, _, w, h) =
+            child_rect(&make_dom_with_child("canvas", &[("width", "120"), ("height", "40")]));
+        assert_eq!((w, h), (120.0, 40.0));
+        // The style attribute beats presentational hints.
+        let (_, _, w, _) = child_rect(&make_dom_with_child(
+            "img",
+            &[("width", "50"), ("style", "width: 70px")],
+        ));
+        assert_eq!(w, 70.0);
+    }
+
+    #[test]
+    fn non_rendered_elements_have_no_box() {
+        for (tag, attrs) in [("script", vec![]), ("div", vec![("hidden", "")])] {
+            let dom = make_dom_with_child(tag, &attrs);
+            assert_eq!(child_rect(&dom), (0.0, 0.0, 0.0, 0.0), "{tag} {attrs:?}");
+        }
     }
 
     #[test]

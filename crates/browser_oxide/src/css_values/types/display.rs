@@ -52,6 +52,45 @@ pub enum Overflow {
     Clip,
 }
 
+/// CSS `border-*-style` values (`<line-style>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderStyle {
+    None,
+    Hidden,
+    Dotted,
+    Dashed,
+    Solid,
+    Double,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
+}
+
+impl BorderStyle {
+    /// Parse a `<line-style>` keyword (ASCII case-insensitive).
+    pub fn from_keyword(ident: &str) -> Option<Self> {
+        Some(match ident.to_ascii_lowercase().as_str() {
+            "none" => Self::None,
+            "hidden" => Self::Hidden,
+            "dotted" => Self::Dotted,
+            "dashed" => Self::Dashed,
+            "solid" => Self::Solid,
+            "double" => Self::Double,
+            "groove" => Self::Groove,
+            "ridge" => Self::Ridge,
+            "inset" => Self::Inset,
+            "outset" => Self::Outset,
+            _ => return None,
+        })
+    }
+
+    /// A `none`/`hidden` border has a used width of zero.
+    pub fn has_width(self) -> bool {
+        !matches!(self, Self::None | Self::Hidden)
+    }
+}
+
 /// CSS `box-sizing` property values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoxSizing {

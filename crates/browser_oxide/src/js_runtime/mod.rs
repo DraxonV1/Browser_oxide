@@ -207,30 +207,29 @@ impl BrowserJsRuntime {
         deno_core::v8::tc_scope!(let tc_scope, scope);
         let script = deno_core::v8::Script::compile(tc_scope, source, script_origin.as_ref())
             .ok_or_else(|| {
-                let exception = match tc_scope.exception() {
-                    Some(exc) => exc,
-                    None => return deno_core::error::AnyError::msg("script compilation failed"),
-                };
-                let msg = exception
-                    .to_string(tc_scope)
+                let msg = tc_scope
+                    .exception()
+                    .and_then(|exc| exc.to_string(tc_scope))
                     .map(|s| s.to_rust_string_lossy(tc_scope))
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| "script compilation failed".to_string());
                 deno_core::error::AnyError::msg(msg)
             })?;
+
         match script.run(tc_scope) {
-            Some(value) => Ok(value
-                .to_string(tc_scope)
-                .map(|s| s.to_rust_string_lossy(tc_scope))
-                .unwrap_or_default()),
-            None => {
-                let exception = match tc_scope.exception() {
-                    Some(exc) => exc,
-                    None => return Err(deno_core::error::AnyError::msg("script execution failed")),
-                };
-                let msg = exception
+            Some(value) => {
+                let s = value
                     .to_string(tc_scope)
                     .map(|s| s.to_rust_string_lossy(tc_scope))
                     .unwrap_or_default();
+                tc_scope.perform_microtask_checkpoint();
+                Ok(s)
+            }
+            None => {
+                let msg = tc_scope
+                    .exception()
+                    .and_then(|exc| exc.to_string(tc_scope))
+                    .map(|s| s.to_rust_string_lossy(tc_scope))
+                    .unwrap_or_else(|| "script execution failed".to_string());
                 Err(deno_core::error::AnyError::msg(msg))
             }
         }

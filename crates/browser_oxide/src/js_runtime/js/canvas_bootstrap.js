@@ -111,9 +111,45 @@
             this.width = width;
             this.height = height;
         }
+        get colorSpace() { return 'srgb'; }
+        get pixelFormat() { return 'rgba-unorm8'; }
     }
+    Object.defineProperty(ImageData.prototype, Symbol.toStringTag, { value: 'ImageData', configurable: true });
     globalThis.ImageData = ImageData;
     _maskFunction(ImageData, 'ImageData');
+
+    // CanvasGradient / CanvasPattern: illegal-constructor interfaces whose
+    // methods live on the prototype (engines read them from there).
+    const CanvasGradient = (typeof globalThis.CanvasGradient === 'function')
+        ? globalThis.CanvasGradient
+        : function CanvasGradient() { throw new TypeError('Illegal constructor'); };
+    const CanvasPattern = (typeof globalThis.CanvasPattern === 'function')
+        ? globalThis.CanvasPattern
+        : function CanvasPattern() { throw new TypeError('Illegal constructor'); };
+    Object.defineProperty(CanvasGradient.prototype, 'addColorStop', {
+        value: _maskFunction(({ addColorStop(offset, color) {
+            if (!this || !Array.isArray(this._stops)) throw new TypeError('Illegal invocation');
+            if (arguments.length < 2) throw new TypeError("Failed to execute 'addColorStop' on 'CanvasGradient': 2 arguments required, but only " + arguments.length + " present.");
+            const o = +offset;
+            if (!(o >= 0 && o <= 1)) throw new DOMException("Failed to execute 'addColorStop' on 'CanvasGradient': The provided value (" + offset + ") is outside the range (0.0, 1.0).", 'IndexSizeError');
+            this._stops.push({ offset: o, color: String(color) });
+        } }).addColorStop, 'addColorStop'),
+        writable: true, configurable: true, enumerable: true,
+    });
+    Object.defineProperty(CanvasPattern.prototype, 'setTransform', {
+        value: _maskFunction(({ setTransform() {} }).setTransform, 'setTransform'),
+        writable: true, configurable: true, enumerable: true,
+    });
+    for (const [C, n] of [[CanvasGradient, 'CanvasGradient'], [CanvasPattern, 'CanvasPattern']]) {
+        Object.defineProperty(C.prototype, Symbol.toStringTag, { value: n, configurable: true });
+        _maskFunction(C, n);
+        Object.defineProperty(globalThis, n, { value: C, writable: true, configurable: true, enumerable: false });
+    }
+    const _mkGradient = (fields) => {
+        const g = Object.create(CanvasGradient.prototype);
+        for (const k of Object.keys(fields)) Object.defineProperty(g, k, { value: fields[k] });
+        return g;
+    };
 
     class CanvasRenderingContext2D {
         #id;
@@ -128,6 +164,11 @@
                     return [s.offset, c[0], c[1], c[2], c[3]];
                 });
                 let coords;
+                if (v._type === "conic") {
+                    const s0 = (v._stops || [])[0];
+                    ops.op_canvas_set_fill_style(this.#id, s0 ? String(s0.color) : '#000');
+                    return;
+                }
                 if (v._type === "linear") {
                     coords = [v._x0, v._y0, v._x1, v._y1];
                 } else {
@@ -238,22 +279,26 @@
             }
         }
 
-        // Gradient — JS-side objects that track color stops
+        // Gradient / pattern — CanvasGradient / CanvasPattern instances
+        // (methods on the prototype, as in Chrome); color stops and geometry
+        // live in internal fields read by the fillStyle/strokeStyle setters.
         createLinearGradient(x0, y0, x1, y1) {
-            const stops = [];
-            return {
-                addColorStop(offset, color) { stops.push({ offset, color }); },
-                _stops: stops, _type: 'linear', _x0: x0, _y0: y0, _x1: x1, _y1: y1,
-            };
+            return _mkGradient({ _stops: [], _type: 'linear', _x0: x0, _y0: y0, _x1: x1, _y1: y1 });
         }
         createRadialGradient(x0, y0, r0, x1, y1, r1) {
-            const stops = [];
-            return {
-                addColorStop(offset, color) { stops.push({ offset, color }); },
-                _stops: stops, _type: 'radial', _x0: x0, _y0: y0, _r0: r0, _x1: x1, _y1: y1, _r1: r1,
-            };
+            return _mkGradient({ _stops: [], _type: 'radial', _x0: x0, _y0: y0, _r0: r0, _x1: x1, _y1: y1, _r1: r1 });
         }
-        createPattern(image, repetition) { return { _image: image, _repetition: repetition || 'repeat' }; }
+        createConicGradient(startAngle, x, y) {
+            return _mkGradient({ _stops: [], _type: 'conic', _a: startAngle, _x0: x, _y0: y });
+        }
+        createPattern(image, repetition) {
+            const p = Object.create(CanvasPattern.prototype);
+            Object.defineProperties(p, { _image: { value: image }, _repetition: { value: repetition || 'repeat' } });
+            return p;
+        }
+        getContextAttributes() {
+            return { alpha: true, colorSpace: 'srgb', colorType: 'unorm8', desynchronized: false, willReadFrequently: false };
+        }
 
         // Clip
         clip() {}
@@ -678,7 +723,24 @@
     // carry `_isWebGL2 = true` (set in getContext) so the surface selector
     // returns the WebGL 2 surface. Static `_g/_g1/_surfaceFor/_gpuCache*` are
     // inherited and resolve to the same shared caches.
-    class WebGL2RenderingContext extends WebGLRenderingContext {}
+    class WebGL2RenderingContext extends WebGLRenderingContext {
+        // SAMPLES (0x80A9) for renderbuffer formats: Chrome/ANGLE-D3D11 → [4].
+        getInternalformatParameter(target, internalformat, pname) {
+            if (arguments.length < 3) throw new TypeError("Failed to execute 'getInternalformatParameter' on 'WebGL2RenderingContext': 3 arguments required, but only " + arguments.length + " present.");
+            return pname === 0x80A9 ? new Int32Array([4]) : null;
+        }
+    }
+    for (const C of [WebGLRenderingContext, WebGL2RenderingContext]) {
+        for (const k of ['drawingBufferColorSpace', 'unpackColorSpace']) {
+            if (Object.prototype.hasOwnProperty.call(C.prototype, k)) continue;
+            let v = 'srgb';
+            Object.defineProperty(C.prototype, k, {
+                get: _maskFunction(function () { return v; }, 'get ' + k),
+                set: _maskFunction(function (x) { if (x === 'srgb' || x === 'display-p3') v = x; }, 'set ' + k),
+                configurable: true, enumerable: true,
+            });
+        }
+    }
 
     // AudioContext + OfflineAudioContext
     // Simulates the pipeline commonly used for audio fingerprinting:

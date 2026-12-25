@@ -12,6 +12,8 @@ async fn main() {
     let profile = match profile_name.as_str() {
         "chrome_148_macos" => browser_oxide::stealth::presets::chrome_148_macos(),
         "chrome_148_windows" => browser_oxide::stealth::presets::chrome_148_windows(),
+        "chrome_150_windows" => browser_oxide::stealth::presets::chrome_150_windows(),
+        "chrome_150_macos" => browser_oxide::stealth::presets::chrome_150_macos(),
         "firefox_135_macos" => browser_oxide::stealth::presets::firefox_135_macos(),
         "iphone_15_pro_safari_18" => browser_oxide::stealth::presets::iphone_15_pro_safari_18(),
         "pixel_9_pro_chrome_148" => browser_oxide::stealth::presets::pixel_9_pro_chrome_148(),

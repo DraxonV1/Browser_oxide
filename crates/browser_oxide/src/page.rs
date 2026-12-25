@@ -436,6 +436,32 @@ async fn scrub_cookie_collision(url: &str, client: &crate::net::HttpClient) {
     }
 }
 
+/// Synthetic user-input driver `Page::navigate` installs as an init script.
+const HUMANIZE_JS: &str = include_str!("js/humanize.js");
+
+/// Profile for the nested browsing context of `<iframe>` `node`: its
+/// viewport (`innerWidth`/`innerHeight` and layout viewport) is the iframe
+/// element's content box in the embedder's layout — 0×0 when it generates no
+/// box — while screen, outer window size and everything else stay the
+/// embedder's.
+fn frame_profile(
+    embedder: &mut BrowserEventLoop,
+    node: crate::dom::node::NodeId,
+    profile: &crate::stealth::StealthProfile,
+) -> crate::stealth::StealthProfile {
+    let (w, h) = {
+        let rt = embedder.runtime_mut().inner();
+        let state = rt.op_state();
+        let mut state = state.borrow_mut();
+        let ds = &mut *state.borrow_mut::<crate::js_runtime::state::DomState>();
+        ds.layout_engine.content_box_size(&ds.dom, node).unwrap_or((0.0, 0.0))
+    };
+    let mut p = profile.clone();
+    p.inner_width = w.round() as u32;
+    p.inner_height = h.round() as u32;
+    p
+}
+
 /// A browser page. Owns a DOM, JS runtime, and event loop.
 ///
 /// # Example
@@ -446,6 +472,13 @@ async fn scrub_cookie_collision(url: &str, client: &crate::net::HttpClient) {
 pub struct Page {
     // Children hold V8 isolates created after parent — must drop first
     children: Vec<iframe::ChildIframe>,
+    /// `(iframe node, src)` pairs whose load failed (fetch error, non-2xx,
+    /// CSP). `rematerialize_iframes` skips them so a failing frame is not
+    /// re-fetched on every pump; a changed `src` is a new navigation.
+    failed_frames: Vec<(crate::dom::node::NodeId, String)>,
+    /// Scripts evaluated in every document of this page — the top document
+    /// and each child frame — before its own scripts.
+    init_scripts: Vec<String>,
     event_loop: BrowserEventLoop,
     url: String,
     /// Registered [`crate::ChallengeSolver`]s. `Page::navigate` registers
@@ -456,6 +489,7 @@ pub struct Page {
     /// challenge loop). The list is only consulted inside the navigate
     /// iteration.
     solvers: std::sync::Arc<[std::sync::Arc<dyn crate::ChallengeSolver>]>,
+    pub client: crate::net::HttpClient,
 }
 
 impl Drop for Page {
@@ -621,7 +655,10 @@ impl Page {
             event_loop,
             url: url.to_string(),
             children: Vec::new(),
+            failed_frames: Vec::new(),
+            init_scripts: Vec::new(),
             solvers: std::sync::Arc::from(Vec::<std::sync::Arc<dyn crate::ChallengeSolver>>::new()),
+            client,
         })
     }
 
@@ -639,6 +676,7 @@ impl Page {
 
         // Drop old iframe children
         self.children.clear();
+        self.failed_frames.clear();
 
         // Update URL (URL-state setup, not a real navigation).
         self.url = url.to_string();
@@ -869,8 +907,11 @@ impl Page {
         };
         for info in &iframes {
             if let Some(srcdoc) = &info.srcdoc {
-                match iframe::ChildIframe::from_srcdoc(info.node_id, srcdoc, &p).await {
-                    Ok(child) => children.push(child),
+                match iframe::ChildIframe::from_srcdoc(info.node_id, srcdoc, &p, &[]).await {
+                    Ok(mut child) => {
+                        child.settle(Duration::from_secs(5)).await;
+                        children.push(child);
+                    }
                     Err(e) => tracing::warn!(error = %e, "iframe srcdoc error"),
                 }
             }
@@ -880,7 +921,10 @@ impl Page {
             event_loop,
             url: url.to_string(),
             children,
+            failed_frames: Vec::new(),
+            init_scripts: Vec::new(),
             solvers: std::sync::Arc::from(Vec::<std::sync::Arc<dyn crate::ChallengeSolver>>::new()),
+            client,
         })
     }
 
@@ -894,32 +938,20 @@ impl Page {
         self.children.len()
     }
 
-    /// FP-E1: post-JS DOM rescan — materialize **script-injected**
-    /// iframes.
+    /// Load **script-inserted** iframes.
     ///
-    /// `find_iframes` runs only at *build time* over the parsed DOM
-    /// (`build_page_with_scripts_init_and_storage`). When a vendor
-    /// challenge script `appendChild`s `<iframe src="https://
-    /// geo.captcha-delivery.com/…">` or a
-    /// `challenges.…/…` turnstile-style widget *after* build, the
-    /// `dom_bootstrap.js` hook only fabricates a synthetic
-    /// `contentWindow` — the challenge document is **never fetched or
-    /// executed**, which structurally blocks those vendor challenge
-    /// iframes and modern managed-challenge widgets. This is currently
-    /// the single highest-leverage rendering gap.
+    /// `find_iframes` at build time only sees frames in the parsed DOM. A
+    /// frame a script inserts later (including inside a closed shadow
+    /// root, as challenge widgets do) would otherwise get only the
+    /// synthetic `contentWindow` from `dom_bootstrap.js` and its document
+    /// would never load.
     ///
-    /// This rescans the *current* (post-JS) DOM and, for every iframe
-    /// whose `node_id` is not already materialized in `self.children`,
-    /// performs the SAME real cross-origin fetch + child-context
-    /// execution the build-time path does (`ChildIframe::from_url`,
-    /// CSP-`frame-src`-gated identically to build time). Returns the
-    /// number of newly materialized iframes. Idempotent: re-running
-    /// only picks up iframes injected since the last call.
-    ///
-    /// Caller MUST gate this on a challenge-origin flag (it is invoked
-    /// only inside the challenge poll) so it never runs for a benign
-    /// nav ⇒ zero regression risk, same narrow-gating
-    /// discipline as `started_as_dd/cf/seccpt_challenge`.
+    /// Rescans the current DOM and, for each iframe not yet a child
+    /// context, performs the same subframe navigation + child-context
+    /// execution as build time (`ChildIframe::from_url`, CSP-`frame-src`
+    /// gated). Returns the number of newly loaded frames. Idempotent; a
+    /// frame whose load failed is not retried until its `src` changes.
+    /// Called from [`Page::pump`] and the challenge poll.
     pub async fn rematerialize_iframes(
         &mut self,
         base_url: &str,
@@ -936,40 +968,69 @@ impl Page {
             iframe::find_iframes(&dom_state.dom)
         };
         let already: Vec<_> = self.children.iter().map(|c| c.node_id).collect();
+        let init_scripts = self.init_scripts.clone();
         let mut materialized = 0usize;
         for info in &iframes {
             if already.contains(&info.node_id) {
                 continue; // already a real child context — not script-new
             }
+            let key = info.srcdoc.as_ref().or(info.src.as_ref()).cloned().unwrap_or_default();
+            if self
+                .failed_frames
+                .iter()
+                .any(|(id, k)| *id == info.node_id && *k == key)
+            {
+                continue;
+            }
+            let child_profile = frame_profile(&mut self.event_loop, info.node_id, profile);
             if let Some(srcdoc) = &info.srcdoc {
-                match iframe::ChildIframe::from_srcdoc(info.node_id, srcdoc, profile).await {
+                match iframe::ChildIframe::from_srcdoc(info.node_id, srcdoc, &child_profile, &init_scripts).await {
                     Ok(child) => {
                         self.children.push(child);
                         materialized += 1;
                     }
-                    Err(e) => tracing::warn!(error = %e, "rematerialize srcdoc error"),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "rematerialize srcdoc error");
+                        self.failed_frames.push((info.node_id, key));
+                    }
                 }
             } else if let Some(src) = &info.src {
                 if src.is_empty() || src.starts_with("javascript:") {
                     continue; // blank/JS frames are handled at build time
                 }
-                if let Some(full_src) = Self::resolve_url(base_url, src) {
+                let Some(full_src) = Self::resolve_url(base_url, src) else {
+                    self.failed_frames.push((info.node_id, key));
+                    continue;
+                };
+                {
                     match iframe::ChildIframe::from_url(
                         info.node_id,
                         &full_src,
+                        base_url,
                         client,
-                        Some(profile),
+                        Some(&child_profile),
+                        &init_scripts,
                     )
                     .await
                     {
                         Ok(child) => {
+                            // Fire `load` on the owning <iframe> element — by
+                            // node id, so frames inside (closed) shadow roots
+                            // get it too. `dispatchEvent` also runs `onload`.
+                            let _ = self.event_loop.execute_script(&format!(
+                                "(function(){{try{{var f=_browser_oxide.__nodeById({});if(f)f.dispatchEvent(new Event('load'));}}catch(_){{}}}})()",
+                                info.node_id.to_raw()
+                            ));
                             self.children.push(child);
                             materialized += 1;
                         }
-                        Err(e) => tracing::warn!(
-                            src = %full_src, error = %e,
-                            "rematerialize src-iframe error (CSP-blocked or fetch failed)"
-                        ),
+                        Err(e) => {
+                            tracing::warn!(
+                                src = %full_src, error = %e,
+                                "rematerialize src-iframe error (CSP-blocked or fetch failed)"
+                            );
+                            self.failed_frames.push((info.node_id, key));
+                        }
                     }
                 }
             }
@@ -977,8 +1038,119 @@ impl Page {
         materialized
     }
 
+    /// Pump cross-origin postMessage queues bidirectionally between parent and child iframes.
+    pub async fn pump_iframe_messages(&mut self) -> usize {
+        let mut total = 0;
+        // 1. Drain child -> parent messages
+        for child in self.children.iter_mut() {
+            let frame_node_id = child.node_id.to_raw();
+            let drain_js = "JSON.stringify((globalThis._toParentMessages || []).splice(0))";
+            if let Ok(json_str) = child.event_loop.execute_script(drain_js) {
+                if let Ok(msgs) = serde_json::from_str::<Vec<serde_json::Value>>(&json_str) {
+                    for m in msgs {
+                        total += 1;
+                        let data = &m["data"];
+                        let origin = m["origin"].as_str().unwrap_or("");
+                        let data_encoded = serde_json::to_string(data).unwrap_or_else(|_| "null".to_string());
+                        let origin_encoded = serde_json::to_string(origin).unwrap_or_else(|_| "\"\"".to_string());
+                        // Trusted delivery on a task, as the UA does; `source`
+                        // is the owning <iframe>'s contentWindow, so
+                        // `event.source === iframe.contentWindow` holds.
+                        let dispatch_js = format!(
+                            "(function(){{try{{var el=_browser_oxide.__nodeById({frame_node_id});\
+                             _browser_oxide.__deliverMessage({data_encoded},{origin_encoded},(el&&el.contentWindow)||null);}}catch(_){{}}}})()"
+                        );
+                        let _ = self.event_loop.execute_script(&dispatch_js);
+                    }
+                }
+            }
+        }
+
+        // Run parent event loop briefly so parent listeners process messages and can postMessage back
+        if total > 0 {
+            let _ = self.event_loop.run_until_idle(Duration::from_millis(50)).await;
+        }
+
+        // 2. Drain parent -> child messages
+        let drain_parent_js = "JSON.stringify((globalThis._toChildMessages || []).splice(0))";
+        if let Ok(json_str) = self.event_loop.execute_script(drain_parent_js) {
+            if let Ok(msgs) = serde_json::from_str::<Vec<serde_json::Value>>(&json_str) {
+                for m in msgs {
+                    let target_node_id = m["nodeId"].as_i64();
+                    let data = &m["data"];
+                    let origin = m["origin"].as_str().unwrap_or("");
+                    let data_encoded = serde_json::to_string(data).unwrap_or_else(|_| "null".to_string());
+                    let origin_encoded = serde_json::to_string(origin).unwrap_or_else(|_| "\"\"".to_string());
+
+                    for child in self.children.iter_mut() {
+                        let matches = if let Some(nid) = target_node_id {
+                            child.node_id.to_raw() as i64 == nid
+                        } else {
+                            true
+                        };
+                        if matches {
+                            total += 1;
+                            let dispatch_child_js = format!(
+                                "(function(){{try{{_browser_oxide.__deliverMessage({data_encoded},{origin_encoded},window.parent);}}catch(_){{}}}})()"
+                            );
+                            let _ = child.event_loop.execute_script(&dispatch_child_js);
+                        }
+                    }
+                }
+            }
+        }
+
+        total
+    }
+
+    /// Advance the page like a live browser tab for up to ~`slice` per
+    /// frame: run the parent's event loop, load any script-inserted iframes,
+    /// exchange postMessage traffic, and tick every child frame. Returns
+    /// whether anything is still in flight (pending work in any frame, a
+    /// frame just loaded, or messages crossed).
+    pub async fn pump(&mut self, slice: Duration) -> bool {
+        crate::js_runtime::extensions::fetch_ext::set_fetch_client(self.client.clone());
+        let parent_busy = Self::tick(&mut self.event_loop, slice).await;
+        let profile = self.client.profile().clone();
+        let base_url = self.url.clone();
+        let client = self.client.clone();
+        let loaded = self.rematerialize_iframes(&base_url, &client, &profile).await;
+        let messages = self.pump_iframe_messages().await;
+        let mut children_busy = false;
+        for child in &mut self.children {
+            crate::js_runtime::extensions::fetch_ext::set_fetch_client(child.client.clone());
+            children_busy |= Self::tick(&mut child.event_loop, slice).await;
+        }
+        crate::js_runtime::extensions::fetch_ext::set_fetch_client(self.client.clone());
+        parent_busy || children_busy || loaded > 0 || messages > 0
+    }
+
+    /// One event-loop slice; an exception escaping to the top level is
+    /// reported to that realm's console (the page keeps running, as in a
+    /// browser). Returns whether work is still pending.
+    async fn tick(event_loop: &mut BrowserEventLoop, slice: Duration) -> bool {
+        match event_loop.run_until_idle(slice).await {
+            Ok(IdleReason::AllWorkDone) => false,
+            Ok(IdleReason::Timeout) => true,
+            Err(e) => {
+                event_loop.report_uncaught(&e);
+                true
+            }
+        }
+    }
+
+    /// Console messages `(level, text)` of the top document (`frame =
+    /// None`) or of child frame `frame`, including uncaught exceptions.
+    pub fn console_messages(&mut self, frame: Option<usize>) -> Option<Vec<(&'static str, String)>> {
+        match frame {
+            None => Some(self.event_loop.console_messages()),
+            Some(i) => self.children.get_mut(i).map(|c| c.event_loop.console_messages()),
+        }
+    }
+
     /// Evaluate arbitrary JavaScript and return the result as a string.
     pub fn evaluate(&mut self, js: &str) -> Result<String, deno_core::error::AnyError> {
+        crate::js_runtime::extensions::fetch_ext::set_fetch_client(self.client.clone());
         self.event_loop.execute_script(js)
     }
 
@@ -1007,6 +1179,92 @@ impl Page {
         timeout: Duration,
     ) -> Result<IdleReason, deno_core::error::AnyError> {
         self.event_loop.execute_and_run(js, timeout).await
+    }
+
+    pub async fn evaluate_await(
+        &mut self,
+        js: &str,
+        timeout: Duration,
+    ) -> Result<String, deno_core::error::AnyError> {
+        crate::js_runtime::extensions::fetch_ext::set_fetch_client(self.client.clone());
+        self.event_loop.runtime_mut().cancel_terminate_execution();
+        let encoded = serde_json::to_string(js).unwrap_or_else(|_| "\"\"".to_string());
+        let wrapper = format!(
+            r#"(function(){{
+globalThis.__bo_eval_async={{done:false,ok:true,value:null,error:null}};
+Promise.resolve().then(function(){{return eval({encoded});}}).then(function(v){{
+  var value; try{{value=JSON.stringify(v===undefined?null:v);}}catch(e){{value=JSON.stringify(String(v));}}
+  globalThis.__bo_eval_async={{done:true,ok:true,value:value,error:null}};
+}},function(e){{
+  globalThis.__bo_eval_async={{done:true,ok:false,value:null,error:String(e&&e.stack||e)}};
+}});
+}})()"#
+        );
+        self.event_loop.execute_script(&wrapper)?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let slice = remaining.min(Duration::from_millis(50));
+            self.pump(slice).await;
+            let done = self
+                .event_loop
+                .execute_script(
+                    "String(!!(globalThis.__bo_eval_async && globalThis.__bo_eval_async.done))",
+                )
+                .unwrap_or_default();
+            if done == "true" {
+                let ok = self
+                    .event_loop
+                    .execute_script("String(!!globalThis.__bo_eval_async.ok)")
+                    .unwrap_or_default();
+                if ok != "true" {
+                    let err = self
+                        .event_loop
+                        .execute_script(
+                            "String(globalThis.__bo_eval_async.error||'evaluate_async failed')",
+                        )
+                        .unwrap_or_else(|_| "evaluate_async failed".into());
+                    return Err(deno_core::error::AnyError::msg(err));
+                }
+                return Ok(self
+                    .event_loop
+                    .execute_script(
+                        "globalThis.__bo_eval_async.value==null?'null':String(globalThis.__bo_eval_async.value)",
+                    )
+                    .unwrap_or_else(|_| "null".into()));
+            }
+        }
+        Err(deno_core::error::AnyError::msg("evaluate_async timed out"))
+    }
+
+    /// Number of active child iframes in this page.
+    pub fn frame_count(&self) -> usize {
+        self.children.len()
+    }
+
+    /// Evaluate JS inside a specific child iframe's V8 context by index.
+    pub fn evaluate_in_frame(
+        &mut self,
+        index: usize,
+        js: &str,
+    ) -> Result<String, deno_core::error::AnyError> {
+        crate::js_runtime::extensions::fetch_ext::set_fetch_client(self.client.clone());
+        let total = self.children.len();
+        let frame = self.children.get_mut(index).ok_or_else(|| {
+            deno_core::error::AnyError::msg(format!(
+                "frame index {} out of bounds (have {} frames)",
+                index, total
+            ))
+        })?;
+        frame.evaluate(js)
+    }
+
+    /// Query text inside a specific child iframe by selector.
+    pub fn query_text_in_frame(&mut self, index: usize, selector: &str) -> Option<String> {
+        self.children.get_mut(index).and_then(|f| f.query_text(selector))
     }
 
     /// Get the page title (document.title).
@@ -1241,8 +1499,22 @@ impl Page {
         // Opt-out via `navigate_pure(url, profile, max_iter)` for
         // deterministic snapshot tests where synthetic input would skew
         // results.
-        let humanize = include_str!("js/humanize.js").to_string();
-        Self::navigate_with_init(url, profile, max_iterations, vec![humanize]).await
+        Box::pin(Self::navigate_with_scripts(url, profile, max_iterations, Vec::new())).await
+    }
+
+    /// [`Page::navigate`] plus caller `scripts` evaluated in every document
+    /// of the page — top document and child frames — before the
+    /// document's own scripts (CDP `addScriptToEvaluateOnNewDocument`).
+    pub async fn navigate_with_scripts(
+        url: &str,
+        profile: crate::stealth::StealthProfile,
+        max_iterations: u8,
+        scripts: Vec<String>,
+    ) -> Result<Self, deno_core::error::AnyError> {
+        let mut init = Vec::with_capacity(scripts.len() + 1);
+        init.push(HUMANIZE_JS.to_string());
+        init.extend(scripts);
+        Box::pin(Self::navigate_with_init(url, profile, max_iterations, init)).await
     }
 
     /// Like [`Page::navigate`] but with a caller-supplied
@@ -1256,7 +1528,7 @@ impl Page {
         max_iterations: u8,
         solvers: std::sync::Arc<[std::sync::Arc<dyn crate::ChallengeSolver>]>,
     ) -> Result<Self, deno_core::error::AnyError> {
-        let humanize = include_str!("js/humanize.js").to_string();
+        let humanize = HUMANIZE_JS.to_string();
         Self::navigate_with_init_solvers(url, profile, max_iterations, vec![humanize], solvers)
             .await
     }
@@ -1270,7 +1542,7 @@ impl Page {
         profile: crate::stealth::StealthProfile,
         max_iterations: u8,
     ) -> Result<Self, deno_core::error::AnyError> {
-        Self::navigate_with_init(url, profile, max_iterations, Vec::new()).await
+        Box::pin(Self::navigate_with_init(url, profile, max_iterations, Vec::new())).await
     }
 
     /// Alias of [`Page::navigate`] preserved for backward compatibility.
@@ -1299,13 +1571,13 @@ impl Page {
         max_iterations: u8,
         init_scripts: Vec<String>,
     ) -> Result<Self, deno_core::error::AnyError> {
-        Self::navigate_with_init_solvers(
+        Box::pin(Self::navigate_with_init_solvers(
             url,
             profile,
             max_iterations,
             init_scripts,
             Self::default_solvers(),
-        )
+        ))
         .await
     }
 
@@ -1450,7 +1722,7 @@ impl Page {
         let html = resp.text();
         let resp_url = resp.url.clone();
         let timings = resp.timings.clone();
-        let mut page = Self::navigate_loop_internal(
+        let mut page = Box::pin(Self::navigate_loop_internal(
             html,
             resp_url,
             profile,
@@ -1463,7 +1735,7 @@ impl Page {
             csp_headers_ro,
             resp.accept_ch_upgrade,
             solvers,
-        )
+        ))
         .await?;
 
         page.event_loop()
@@ -1615,6 +1887,7 @@ impl Page {
         // isolates than this Page's, so clearing here keeps V8's
         // reverse-creation-order drop requirement satisfied.
         self.children.clear();
+        self.failed_frames.clear();
     }
 
     /// Navigate this *warm* Page to a new URL by reusing its V8 isolate
@@ -1852,6 +2125,12 @@ impl Page {
             prefetched.insert(r.0, r.1);
             all_timings.push(r.2);
         }
+        // `<script src="data:…">` carries its body in the URL.
+        for (i, script) in scripts_meta.iter().enumerate() {
+            if let Some(code) = script.src.as_deref().and_then(crate::net::data_url::decode_text) {
+                prefetched.insert(i, code);
+            }
+        }
 
         // Cancel all in-flight timers from the previous page and clear
         // cross-nav JS buffers BEFORE swapping the DOM, so any straggler
@@ -1862,6 +2141,7 @@ impl Page {
         // Swap DOM (also resets `TimerState` Rust-side).
         self.event_loop.runtime_mut().replace_dom(dom, stylesheets);
         self.children.clear();
+        self.failed_frames.clear();
         self.url = resp_url.clone();
         for t in all_timings {
             self.event_loop.runtime_mut().record_resource_timing(t);
@@ -1964,7 +2244,7 @@ impl Page {
         // has been cancelled by the generation bump, so we install fresh.
         let _ = self
             .event_loop
-            .execute_script(include_str!("js/humanize.js"));
+            .execute_script(HUMANIZE_JS);
 
         // DOMContentLoaded + load events — same setTimeout(0) trick the
         // cold build uses so dispatched handlers run inside the event
@@ -2015,7 +2295,7 @@ impl Page {
         Ok(())
     }
 
-    async fn navigate_loop_internal(
+    pub async fn navigate_loop_internal(
         html: String,
         resp_url: String,
         profile: crate::stealth::StealthProfile,
@@ -2218,6 +2498,12 @@ impl Page {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(140_000);
             host_budget_default_ms.max(seccpt_budget)
+        } else if started_as_managed_challenge {
+            let managed_budget = std::env::var("BROWSER_OXIDE_MANAGED_BUDGET_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(45_000);
+            host_budget_default_ms.max(managed_budget)
         } else {
             host_budget_default_ms
         };
@@ -2289,14 +2575,14 @@ impl Page {
                 tracing::debug!(cookies = %cookies_before, "navigate jar cookies (before)");
             }
 
-            let mut page = Self::build_page_with_scripts_init_and_storage(
+            let mut page = Box::pin(Self::build_page_with_scripts_init_and_storage(
                 &current_html,
                 &current_url,
                 &profile,
                 &client,
                 &init_scripts,
                 current_storage.take(),
-            )
+            ))
             .await?;
 
             // Install the V8 deadline watcher for the remainder of the
@@ -2501,41 +2787,37 @@ impl Page {
             // PoW completions, challenge-driven assigns). Replaces the previous
             // fixed 2s wait. Checks every 200ms for up to 10s total; exits early
             // on first hit.
+            let has_embedded_widget = page.has_element(".cf-turnstile, [data-sitekey], .g-recaptcha, .h-captcha");
             if pending_info.is_empty()
                 && (page.is_anti_bot_challenge()
                     || started_as_interstitial_challenge
                     || started_as_seccpt_challenge
                     || started_as_managed_challenge
-                    || started_as_awswaf_challenge)
+                    || started_as_awswaf_challenge
+                    || has_embedded_widget)
             {
-                let deadline = std::time::Instant::now() + Duration::from_secs(90);
+                let poll_secs = if has_embedded_widget { 3 } else { 90 };
+                let deadline = std::time::Instant::now() + Duration::from_secs(poll_secs);
                 while std::time::Instant::now() < deadline {
-                    let _ = page
-                        .event_loop()
-                        .run_until_idle(Duration::from_millis(200))
-                        .await;
-                    // A challenge script may have appendChild'd a
-                    // cross-origin challenge iframe (e.g. a
-                    // geo.captcha-delivery.com or a
-                    // challenges.…/ widget) during the tick above.
-                    // `find_iframes` ran only at build time, so such a
-                    // script-injected iframe otherwise gets ONLY a
-                    // synthetic contentWindow shim and its challenge
-                    // document is never fetched/executed (a structural
-                    // blocker for modern challenge iframes). Materialize
-                    // it for real here. Idempotent + cheap (DOM walk only)
-                    // when nothing new appeared; gated by this poll's
-                    // challenge condition ⇒ never runs for a benign nav
-                    // (zero regression).
-                    let _ = page
-                        .rematerialize_iframes(&current_url, &client, &profile)
-                        .await;
+                    // Tick the page like a live tab: parent event loop,
+                    // script-inserted (challenge) iframes loaded for real,
+                    // postMessage exchanged, child frames ticked.
+                    page.pump(Duration::from_millis(200)).await;
                     pending_info = page
                         .event_loop()
                         .execute_script(PENDING_NAV_JS)
                         .unwrap_or_default();
                     if !pending_info.is_empty() {
                         break;
+                    }
+                    if has_embedded_widget {
+                        let is_filled = page
+                            .evaluate("Boolean(document.querySelector('[name=cf-turnstile-response], [name=g-recaptcha-response], [name=h-captcha-response]')?.value)")
+                            .unwrap_or_default();
+                        if is_filled == "true" {
+                            tracing::info!("Embedded captcha/turnstile token filled!");
+                            break;
+                        }
                     }
                     // For this vendor's nav, i.js's round-trip
                     // typically lands a fresh `datadome=` cookie WITHOUT
@@ -3408,7 +3690,7 @@ impl Page {
         .await
     }
 
-    async fn build_page_with_scripts_init_and_storage(
+    pub async fn build_page_with_scripts_init_and_storage(
         html: &str,
         url: &str,
         profile: &crate::stealth::StealthProfile,
@@ -3600,6 +3882,12 @@ impl Page {
         for (i, text, timings) in fetched_scripts_results.into_iter().flatten() {
             prefetched.insert(i, text);
             all_timings.push(timings);
+        }
+        // `<script src="data:…">` carries its body in the URL.
+        for (i, script) in scripts.iter().enumerate() {
+            if let Some(code) = script.src.as_deref().and_then(crate::net::data_url::decode_text) {
+                prefetched.insert(i, code);
+            }
         }
 
         let runtime = BrowserJsRuntime::with_options(
@@ -4108,7 +4396,12 @@ impl Page {
         // cookie. Cutting this below ~5 s causes those chains to never
         // complete and the outer loop returns the challenge stub as the
         // "rendered" page.
-        if let Err(e) = event_loop.run_until_idle(Duration::from_secs(8)).await {
+        let build_drain = std::env::var("BROWSER_OXIDE_BUILD_DRAIN_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::from_secs(8));
+        if let Err(e) = event_loop.run_until_idle(build_drain).await {
             tracing::warn!(error = %e, "Event loop error during run");
         }
         mark!("build-phase run_until_idle");
@@ -4173,19 +4466,38 @@ impl Page {
             }
         }
 
-        // Process iframes (srcdoc and src)
+        // Process iframes (srcdoc and src). Synthetic top-level input
+        // (humanize.js) stays in the top document; every other init script
+        // also runs in child frames.
+        let frame_init_scripts: Vec<String> = init_scripts
+            .iter()
+            .filter(|s| s.as_str() != HUMANIZE_JS)
+            .cloned()
+            .collect();
         let mut children = Vec::new();
         let iframes = {
             let dom_ref = event_loop.runtime_mut().inner();
             let state = dom_ref.op_state();
             let state = state.borrow();
             let dom_state = state.borrow::<crate::js_runtime::state::DomState>();
-            iframe::find_iframes(&dom_state.dom)
+            // BROWSER_OXIDE_DEFER_IFRAMES: leave every frame to the live
+            // `pump` loop (`rematerialize_iframes`), which interleaves frame
+            // ticks with postMessage exchange and fires the owner's `load`,
+            // instead of settling each child in isolation here.
+            if std::env::var("BROWSER_OXIDE_DEFER_IFRAMES").is_ok() {
+                Vec::new()
+            } else {
+                iframe::find_iframes(&dom_state.dom)
+            }
         };
         for info in &iframes {
+            let child_profile = frame_profile(&mut event_loop, info.node_id, profile);
             if let Some(srcdoc) = &info.srcdoc {
-                match iframe::ChildIframe::from_srcdoc(info.node_id, srcdoc, profile).await {
-                    Ok(child) => children.push(child),
+                match iframe::ChildIframe::from_srcdoc(info.node_id, srcdoc, &child_profile, &frame_init_scripts).await {
+                    Ok(mut child) => {
+                        child.settle(Duration::from_secs(5)).await;
+                        children.push(child);
+                    }
                     Err(e) => tracing::warn!(error = %e, "iframe srcdoc error"),
                 }
             } else if let Some(src) = &info.src {
@@ -4194,12 +4506,17 @@ impl Page {
                         match iframe::ChildIframe::from_url(
                             info.node_id,
                             &full_src,
+                            url,
                             client,
-                            Some(profile),
+                            Some(&child_profile),
+                            &frame_init_scripts,
                         )
                         .await
                         {
-                            Ok(child) => children.push(child),
+                            Ok(mut child) => {
+                                child.settle(Duration::from_secs(10)).await;
+                                children.push(child);
+                            }
                             Err(e) => {
                                 tracing::warn!(src = %full_src, error = %e, "iframe src error")
                             }
@@ -4210,11 +4527,15 @@ impl Page {
                     match iframe::ChildIframe::from_srcdoc(
                         info.node_id,
                         "<!DOCTYPE html><html><body></body></html>",
-                        profile,
+                        &child_profile,
+                        &frame_init_scripts,
                     )
                     .await
                     {
-                        Ok(child) => children.push(child),
+                        Ok(mut child) => {
+                            child.settle(Duration::from_secs(5)).await;
+                            children.push(child);
+                        }
                         Err(e) => tracing::warn!(error = %e, "iframe javascript blank error"),
                     }
                 }
@@ -4233,7 +4554,10 @@ impl Page {
             event_loop,
             url: url.to_string(),
             children,
+            failed_frames: Vec::new(),
+            init_scripts: frame_init_scripts,
             solvers: std::sync::Arc::from(Vec::<std::sync::Arc<dyn crate::ChallengeSolver>>::new()),
+            client: client.clone(),
         })
     }
 

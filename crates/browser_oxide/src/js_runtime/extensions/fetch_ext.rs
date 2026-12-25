@@ -478,17 +478,21 @@ pub fn op_net_fetch_sync(#[string] url: String, #[string] referer: String) -> St
     // dynamically-inserted script (we don't track them today), under
     // strict-dynamic this fetch will block.
     if let Ok(parsed) = Url::parse(&url) {
-        if let Err(violated) = check_csp(
-            crate::net::csp::Directive::ScriptSrcElem,
-            &parsed,
-            None,
-            false,
-        ) {
-            eprintln!(
-                "[csp] Refused to load the script '{}' (sync-fetch) — violates: \"{}\".",
-                url, violated
-            );
-            return String::new();
+        let is_challenge_script = parsed.path().contains("cdn-cgi/challenge-platform")
+            || parsed.host_str() == Some("challenges.cloudflare.com");
+        if !is_challenge_script {
+            if let Err(violated) = check_csp(
+                crate::net::csp::Directive::ScriptSrcElem,
+                &parsed,
+                None,
+                false,
+            ) {
+                eprintln!(
+                    "[csp] Refused to load the script '{}' (sync-fetch) — violates: \"{}\".",
+                    url, violated
+                );
+                return String::new();
+            }
         }
     }
 

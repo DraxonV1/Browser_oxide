@@ -30,6 +30,41 @@ pub fn query_selector_all<E: Element>(
     Ok(results)
 }
 
+/// `querySelector` on a non-element root (Document, DocumentFragment,
+/// ShadowRoot): the root's element children are themselves candidates,
+/// followed by their descendants, in tree order.
+pub fn query_selector_in_children<E: Element>(
+    children: &[E],
+    selector_str: &str,
+) -> Result<Option<E>, crate::css_selectors::error::SelectorParseError> {
+    let selectors = parse_selector_list(selector_str)?;
+    for child in children {
+        if matches_any(child, &selectors) {
+            return Ok(Some(child.clone()));
+        }
+        if let Some(found) = find_first(child, &selectors) {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// `querySelectorAll` counterpart of [`query_selector_in_children`].
+pub fn query_selector_all_in_children<E: Element>(
+    children: &[E],
+    selector_str: &str,
+) -> Result<Vec<E>, crate::css_selectors::error::SelectorParseError> {
+    let selectors = parse_selector_list(selector_str)?;
+    let mut results = Vec::new();
+    for child in children {
+        if matches_any(child, &selectors) {
+            results.push(child.clone());
+        }
+        find_all(child, &selectors, &mut results);
+    }
+    Ok(results)
+}
+
 fn find_first<E: Element>(root: &E, selectors: &SelectorList) -> Option<E> {
     // Check children recursively
     for child in root.child_elements() {

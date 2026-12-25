@@ -267,45 +267,23 @@
     {
         globalThis.URL = class URL {
             constructor(url, base) {
-                let full = String(url);
-                if (base && !full.match(/^[a-z]+:\/\//i)) {
-                    const b = String(base);
-                    if (full.startsWith('//')) { const proto = b.match(/^([a-z]+:)/i); full = (proto ? proto[1] : 'https:') + full; }
-                    else if (full.startsWith('/')) { const m = b.match(/^([a-z]+:\/\/[^/]+)/i); full = m ? m[1] + full : full; }
-                    else { full = b.replace(/[^/]*$/, '') + full; }
-                }
-                // Opaque-scheme handling (WHATWG URL spec: blob, data,
-                // javascript, about). Real Chrome returns the scheme + ":"
-                // as `.protocol` and "null" for `.origin`; our http-style
-                // regex below would emit "" for both. vNext/10.
-                const _opaqueMatch = full.match(/^(blob|data|javascript|about):/i);
-                if (_opaqueMatch) {
-                    const scheme = _opaqueMatch[1].toLowerCase();
-                    this.protocol = scheme + ':';
-                    this.href = full;
-                    this.pathname = full.slice(scheme.length + 1);
-                    this.search = '';
-                    this.hash = '';
-                    this.host = '';
-                    this.hostname = '';
-                    this.port = '';
-                    this.origin = 'null';
-                    this.username = '';
-                    this.password = '';
-                    this.searchParams = new URLSearchParams('');
-                    return;
-                }
-                const m = full.match(/^([a-z]+):\/\/([^/:]+)(?::(\d+))?(\/[^?#]*)?(\?[^#]*)?(#.*)?$/i);
-                if (m) {
-                    this.protocol = m[1].toLowerCase() + ':'; this.hostname = m[2]; this.port = m[3] || '';
-                    this.pathname = m[4] || '/'; this.search = m[5] || ''; this.hash = m[6] || '';
-                    this.host = this.port ? this.hostname + ':' + this.port : this.hostname;
-                    this.origin = this.protocol + '//' + this.host; this.href = this.origin + this.pathname + this.search + this.hash;
-                } else {
-                    this.href = full; this.protocol = ''; this.hostname = ''; this.port = '';
-                    this.pathname = full; this.search = ''; this.hash = ''; this.host = ''; this.origin = 'null';
-                }
-                this.username = ''; this.password = ''; this.searchParams = new URLSearchParams(this.search);
+                // WHATWG URL parsing (Rust `url` crate): absolute URLs of any
+                // scheme, dot-segments, query/fragment-only relatives, IDNA,
+                // default-port elision — and a TypeError on invalid input,
+                // as in Chrome.
+                const p = ops.op_url_parse(String(url), base === undefined ? "" : String(base), base !== undefined);
+                if (!p) throw new TypeError("Failed to construct 'URL': Invalid URL");
+                this.href = p.href; this.origin = p.origin; this.protocol = p.protocol;
+                this.username = p.username; this.password = p.password;
+                this.host = p.host; this.hostname = p.hostname; this.port = p.port;
+                this.pathname = p.pathname; this.search = p.search; this.hash = p.hash;
+                this.searchParams = new URLSearchParams(this.search);
+            }
+            static canParse(url, base) {
+                return !!ops.op_url_parse(String(url), base === undefined ? "" : String(base), base !== undefined);
+            }
+            static parse(url, base) {
+                try { return new URL(url, base); } catch (_) { return null; }
             }
             toString() { return this.href; }
             toJSON() { return this.href; }

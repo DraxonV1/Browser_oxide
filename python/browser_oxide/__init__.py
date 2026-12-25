@@ -14,9 +14,9 @@ stack and a native fingerprint — no Chromium, no CDP driver.
 
 from enum import Enum
 
-from ._native import Browser, Page, Profile
+from ._native import Browser, HttpResponse, Page, Profile
 
-__all__ = ["Browser", "Page", "Profile", "Verdict"]
+__all__ = ["Browser", "HttpResponse", "Page", "Profile", "Verdict"]
 __version__ = "0.1.0"
 
 

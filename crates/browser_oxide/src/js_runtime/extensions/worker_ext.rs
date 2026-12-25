@@ -9,6 +9,9 @@
 //! produces a blob: URL whose source text can be resolved when a worker is
 //! spawned from it (a common pattern: scripts build an inline worker from a
 //! blob: URL via `URL.createObjectURL`).
+//!
+//! Also backs the `URL` constructor's parsing (`op_url_parse`, WHATWG URL
+//! via the `url` crate) for both window and worker realms.
 
 use crate::js_runtime::extensions::stealth_ext::StealthState;
 use crate::js_runtime::state::DomState;
@@ -591,6 +594,62 @@ pub fn op_worker_self_url() -> String {
     })
 }
 
+/// Components of a parsed URL, in the shape of the `URL` interface's
+/// attributes.
+#[derive(serde::Serialize)]
+pub struct UrlParts {
+    href: String,
+    origin: String,
+    protocol: String,
+    username: String,
+    password: String,
+    host: String,
+    hostname: String,
+    port: String,
+    pathname: String,
+    search: String,
+    hash: String,
+}
+
+/// WHATWG URL parsing for the JS `URL` constructor: `url` resolved against
+/// `base` when `has_base`. `None` means "Invalid URL" (the constructor
+/// throws).
+#[op2]
+#[serde]
+pub fn op_url_parse(
+    #[string] url: String,
+    #[string] base: String,
+    has_base: bool,
+) -> Option<UrlParts> {
+    let parsed = if has_base {
+        url::Url::parse(&base).ok()?.join(&url).ok()?
+    } else {
+        url::Url::parse(&url).ok()?
+    };
+    let non_empty_prefixed = |prefix: char, s: Option<&str>| {
+        s.filter(|s| !s.is_empty())
+            .map(|s| format!("{prefix}{s}"))
+            .unwrap_or_default()
+    };
+    Some(UrlParts {
+        origin: parsed.origin().ascii_serialization(),
+        protocol: format!("{}:", parsed.scheme()),
+        username: parsed.username().to_string(),
+        password: parsed.password().unwrap_or_default().to_string(),
+        host: match (parsed.host_str(), parsed.port()) {
+            (Some(h), Some(p)) => format!("{h}:{p}"),
+            (Some(h), None) => h.to_string(),
+            _ => String::new(),
+        },
+        hostname: parsed.host_str().unwrap_or_default().to_string(),
+        port: parsed.port().map(|p| p.to_string()).unwrap_or_default(),
+        pathname: parsed.path().to_string(),
+        search: non_empty_prefixed('?', parsed.query()),
+        hash: non_empty_prefixed('#', parsed.fragment()),
+        href: parsed.into(),
+    })
+}
+
 deno_core::extension!(
     worker_extension,
     ops = [
@@ -606,6 +665,7 @@ deno_core::extension!(
         op_worker_terminate,
         op_worker_self_post,
         op_worker_self_url,
+        op_url_parse,
         op_worker_self_recv,
     ],
 );

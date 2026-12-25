@@ -1,13 +1,15 @@
 ((globalThis) => {
-    const ops = Deno && Deno.core && Deno.core.ops;
+    const ops = typeof Deno !== "undefined" && Deno.core && Deno.core.ops;
     // -- Per-page secure-context gating (Phase 7) --------------------
     // The V8 snapshot bootstraps with is_secure_context=true so all
     // [SecureContext]-only Web Platform APIs are baked in. On insecure
     // pages (data:/http:/about:blank) we strip them here to match real
     // Chrome.
     try {
-        const _ops = Deno && Deno.core && Deno.core.ops;
-        const _isSecure = _ops && _ops.op_is_secure_context && _ops.op_is_secure_context();
+        // `Deno` is already hidden by the time cleanup runs, so the op is
+        // unreachable here; `isSecureContext` (installed by window_bootstrap
+        // from `op_is_secure_context`) carries the same per-page answer.
+        const _isSecure = globalThis.isSecureContext !== false;
         if (!_isSecure) {
             // Methods + globals registered as values in the snapshot.
             // Navigator getters (mediaDevices, clipboard, ...) gate
@@ -99,8 +101,7 @@
         // on a macOS UA is a strong inconsistency versus a real browser.
         // Constructor + statics shaped to match
         // Chrome 147's ApplePaySession surface.
-        const _ops2 = Deno && Deno.core && Deno.core.ops;
-        const _isSecureForAP = _ops2 && _ops2.op_is_secure_context && _ops2.op_is_secure_context();
+        const _isSecureForAP = globalThis.isSecureContext === true;
         if (_osName === "macOS" && _isSecureForAP && typeof globalThis.ApplePaySession === "undefined") {
             const _APP = function ApplePaySession(_version, _paymentRequest) {
                 this.onvalidatemerchant = null;

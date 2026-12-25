@@ -1279,3 +1279,24 @@ mod tests {
         }
     }
 }
+
+
+/// Chrome 150 on Windows 10.
+pub fn chrome_150_windows() -> StealthProfile {
+    let mut p = chrome_148_windows();
+    p.browser_version = "150.0.7871.114".into();
+    p.user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36".into();
+    p.app_version = "5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36".into();
+    p.tls_impersonate = "chrome_150".into();
+    p
+}
+
+/// Chrome 150 on macOS.
+pub fn chrome_150_macos() -> StealthProfile {
+    let mut p = chrome_148_macos();
+    p.browser_version = "150.0.7871.114".into();
+    p.user_agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36".into();
+    p.app_version = "5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36".into();
+    p.tls_impersonate = "chrome_150".into();
+    p
+}

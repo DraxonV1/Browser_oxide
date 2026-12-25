@@ -425,6 +425,27 @@
         return !event.defaultPrevented;
     };
 
+    // Report an exception thrown by an event listener: an `error` event on
+    // the global (window.onerror / 'error' listeners) plus the console, as
+    // Chrome does. An exception raised while reporting only reaches the
+    // console, so a throwing error handler cannot recurse.
+    let _reportingListenerException = false;
+    function _reportListenerException(e) {
+        try { console.error(e); } catch (_) {}
+        if (_reportingListenerException || typeof globalThis.dispatchEvent !== "function") return;
+        _reportingListenerException = true;
+        try {
+            globalThis.dispatchEvent(_markTrusted(new ErrorEvent("error", {
+                message: "Uncaught " + (e && e.name ? e.name + ": " + e.message : String(e)),
+                error: e,
+                cancelable: true,
+            })));
+        } catch (_) {
+        } finally {
+            _reportingListenerException = false;
+        }
+    }
+
     function _fireListeners(target, event, capturePhase) {
         // --- 1. Fire on* handler (Target phase only, not capture phase) ---
         if (!capturePhase && !event._stoppedImmediate) {
@@ -434,7 +455,7 @@
                 try {
                     handler.call(target, event);
                 } catch (e) {
-                    console.error(e);
+                    _reportListenerException(e);
                 }
             }
         }
@@ -446,10 +467,17 @@
             const l = listeners[i];
             if (l.capture !== capturePhase) continue;
             if (event._stoppedImmediate) break;
-            if (typeof l.callback === "function") {
-                l.callback.call(target, event);
-            } else if (l.callback && typeof l.callback.handleEvent === "function") {
-                l.callback.handleEvent(event);
+            // A throwing listener is reported and does not stop the remaining
+            // listeners or propagate out of dispatchEvent (DOM "inner invoke":
+            // exceptions are reported, not rethrown).
+            try {
+                if (typeof l.callback === "function") {
+                    l.callback.call(target, event);
+                } else if (l.callback && typeof l.callback.handleEvent === "function") {
+                    l.callback.handleEvent(event);
+                }
+            } catch (e) {
+                _reportListenerException(e);
             }
             if (l.once) toRemove.push(i);
         }

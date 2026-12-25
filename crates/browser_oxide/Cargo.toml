@@ -28,6 +28,7 @@ webgl-render = ["glow"]
 blocker = ["dep:adblock"]
 
 [dependencies]
+regex = "1"
 # --- runtime / async ---
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"

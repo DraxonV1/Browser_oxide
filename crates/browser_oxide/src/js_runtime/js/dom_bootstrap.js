@@ -56,6 +56,10 @@
         _nodeCache.set(nodeId, new WeakRef(node));
         return node;
     }
+    // Handed to window_bootstrap, which moves it onto the internal
+    // `_browser_oxide` namespace (engine-side lookups such as dispatching an
+    // iframe's `load` by node id, including inside closed shadow roots).
+    Object.defineProperty(globalThis, '__boNodeById', { value: _wrapNode, configurable: true });
 
     // Tracks base URLs (query-stripped) of scripts currently being sync-fetched.
     // Guards against re-entrant fetch loops: e.g. Yandex Metrika's bootstrap IIFE
@@ -462,10 +466,13 @@
             return this.nodeType === 9 ? null : _document;
         }
         get isConnected() {
+            // Shadow-including root: a shadow root continues at its host.
             let n = this;
             while (n) {
                 if (n.nodeType === 9) return true;
-                n = n.parentNode;
+                const p = n.parentNode;
+                if (!p && n.nodeType === 11 && n.host) { n = n.host; continue; }
+                n = p;
             }
             return false;
         }
@@ -485,6 +492,14 @@
         get textContent() { return ops.op_dom_get_text_content(_getNodeId(this)); }
         set textContent(val) { ops.op_dom_set_text_content(_getNodeId(this), String(val)); }
         appendChild(child) {
+            if (child && child.nodeType === 11) {
+                const children = Array.from(child.childNodes || []);
+                ops.op_dom_append_child(_getNodeId(this), _getNodeId(child));
+                for (const c of children) {
+                    _onNodeInserted(c);
+                }
+                return child;
+            }
             ops.op_dom_append_child(_getNodeId(this), _getNodeId(child));
             _onNodeInserted(child);
             return child;
@@ -506,6 +521,14 @@
         }
         insertBefore(newChild, refChild) {
             if (refChild === null || refChild === undefined) return this.appendChild(newChild);
+            if (newChild && newChild.nodeType === 11) {
+                const children = Array.from(newChild.childNodes || []);
+                ops.op_dom_insert_before(_getNodeId(this), _getNodeId(newChild), _getNodeId(refChild));
+                for (const c of children) {
+                    _onNodeInserted(c);
+                }
+                return newChild;
+            }
             ops.op_dom_insert_before(_getNodeId(this), _getNodeId(newChild), _getNodeId(refChild));
             _onNodeInserted(newChild);
             return newChild;
@@ -697,7 +720,11 @@
             const els = ops.op_dom_get_child_elements(_getNodeId(this));
             return els.length > 0 ? _wrapNode(els[els.length - 1]) : null;
         }
-        getAttribute(name) { return ops.op_dom_get_attribute(_getNodeId(this), name); }
+        getAttribute(name) {
+            const id = _getNodeId(this);
+            const n = String(name);
+            return ops.op_dom_has_attribute(id, n) ? ops.op_dom_get_attribute(id, n) : null;
+        }
         setAttribute(name, value) { ops.op_dom_set_attribute(_getNodeId(this), name, String(value)); }
         removeAttribute(name) { ops.op_dom_remove_attribute(_getNodeId(this), name); }
         hasAttribute(name) { return ops.op_dom_has_attribute(_getNodeId(this), name); }
@@ -1032,6 +1059,7 @@
             // whenever attachShadow was actually called — observable to
             // scripts that exercise Shadow DOM.
             const shadowRoot = _wrapNode(shadowId);
+            Object.setPrototypeOf(shadowRoot, ShadowRoot.prototype);
             // ShadowRoot inherits Node methods (appendChild, querySelector, etc.)
             Object.defineProperties(shadowRoot, {
                 mode: { value: mode, enumerable: true },
@@ -1060,33 +1088,40 @@
     class HTMLHeadingElement extends HTMLElement {}
     class HTMLAnchorElement extends HTMLElement {}
     class HTMLImageElement extends HTMLElement {}
-    Object.defineProperty(HTMLImageElement.prototype, "width", {
-        get() {
-            const attr = this.getAttribute("width");
-            return attr ? parseInt(attr, 10) : 0;
-        },
-        enumerable: true, configurable: true
-    });
-    Object.defineProperty(HTMLImageElement.prototype, "height", {
-        get() {
-            const attr = this.getAttribute("height");
-            return attr ? parseInt(attr, 10) : 0;
-        },
-        enumerable: true, configurable: true
-    });
+    for (const [dim, nat] of [["width", "nw"], ["height", "nh"]]) {
+        Object.defineProperty(HTMLImageElement.prototype, dim, {
+            get() {
+                const attr = this.getAttribute(dim);
+                if (attr) { const n = parseInt(attr, 10); if (n >= 0) return n; }
+                const s = (globalThis._browser_oxide && _browser_oxide.__imgState && _browser_oxide.__imgState(this)) || null;
+                return s && s.status === 'complete' ? s[nat] : 0;
+            },
+            set(v) { this.setAttribute(dim, String(v >>> 0)); },
+            enumerable: true, configurable: true
+        });
+    }
+    // Image load state lives in a private slot filled by the loader in
+    // window_bootstrap (`_browser_oxide.__imgState`); defaults match an
+    // element with no current request.
+    const _imgSt = (el) => (globalThis._browser_oxide && _browser_oxide.__imgState && _browser_oxide.__imgState(el)) || null;
     Object.defineProperty(HTMLImageElement.prototype, "naturalWidth", {
-        get() { return this.width; },
+        get() { const s = _imgSt(this); return s && s.status === 'complete' ? s.nw : 0; },
         enumerable: true, configurable: true
     });
     Object.defineProperty(HTMLImageElement.prototype, "naturalHeight", {
-        get() { return this.height; },
+        get() { const s = _imgSt(this); return s && s.status === 'complete' ? s.nh : 0; },
         enumerable: true, configurable: true
     });
     Object.defineProperty(HTMLImageElement.prototype, "complete", {
-        get() { return true; }, 
+        get() { const s = _imgSt(this); return !s || s.status !== 'loading'; },
         enumerable: true, configurable: true
     });
-    HTMLImageElement.prototype.decode = function() { return Promise.resolve(); };
+    HTMLImageElement.prototype.decode = function() {
+        const s = _imgSt(this);
+        if (s && s.promise) return s.promise.then(() => undefined);
+        return (s && s.status === 'complete') ? Promise.resolve()
+            : Promise.reject(new DOMException('The source image cannot be decoded.', 'EncodingError'));
+    };
     class HTMLInputElement extends HTMLElement {}
     class HTMLFormElement extends HTMLElement {
         submit() {
@@ -1268,7 +1303,21 @@
         return ops.op_canvas_to_data_url(this._canvasId);
     };
     class HTMLScriptElement extends HTMLElement {}
-    class HTMLStyleElement extends HTMLElement {}
+    {
+        // HTMLOrSVGElement.nonce: internal slot seeded from the attribute.
+        const _nonces = new WeakMap();
+        Object.defineProperty(HTMLElement.prototype, "nonce", {
+            get() { return _nonces.has(this) ? _nonces.get(this) : (this.getAttribute("nonce") || ""); },
+            set(v) { _nonces.set(this, String(v)); },
+            enumerable: true, configurable: true,
+        });
+    }
+    class HTMLStyleElement extends HTMLElement {
+        get sheet() { return _sheetFor(this); }
+        get media() { return this.getAttribute("media") || ""; }
+        set media(v) { this.setAttribute("media", String(v)); }
+        get disabled() { return false; }
+    }
     class HTMLLinkElement extends HTMLElement {}
     class HTMLMetaElement extends HTMLElement {}
     class HTMLTableElement extends HTMLElement {}
@@ -1286,7 +1335,22 @@
     class HTMLTableSectionElement extends HTMLElement {}
     class HTMLLabelElement extends HTMLElement {}
     class HTMLOptionElement extends HTMLElement {}
-    class HTMLTemplateElement extends HTMLElement {}
+    const _tplContent = new WeakMap();
+    class HTMLTemplateElement extends HTMLElement {
+        // Template contents: a DocumentFragment built from the template's
+        // markup (re-derived when the markup changes).
+        get content() {
+            const html = this.innerHTML;
+            const c = _tplContent.get(this);
+            if (c && c.html === html) return c.frag;
+            const frag = _document.createDocumentFragment();
+            const holder = _document.createElement("div");
+            holder.innerHTML = html;
+            while (holder.firstChild) frag.appendChild(holder.firstChild);
+            _tplContent.set(this, { html, frag });
+            return frag;
+        }
+    }
     class HTMLPreElement extends HTMLElement {}
     class HTMLQuoteElement extends HTMLElement {}
 
@@ -1348,19 +1412,74 @@
         } catch {}
     }
 
-    class Text extends Node {
+    class CharacterData extends Node {
         get data() { return ops.op_dom_get_text_content(_getNodeId(this)); }
-        set data(val) { ops.op_dom_set_text_content(_getNodeId(this), String(val)); }
+        set data(val) { ops.op_dom_set_text_content(_getNodeId(this), val === null ? "" : String(val)); }
+        get nodeValue() { return this.data; }
+        set nodeValue(val) { this.data = val; }
         get length() { return this.data.length; }
+        substringData(offset, count) {
+            const d = this.data; offset >>>= 0;
+            if (offset > d.length) throw new DOMException("Failed to execute 'substringData' on 'CharacterData': The offset " + offset + " is greater than the node's length (" + d.length + ").", "IndexSizeError");
+            return d.substr(offset, count >>> 0);
+        }
+        appendData(data) { this.data = this.data + String(data); }
+        insertData(offset, data) { this.replaceData(offset, 0, data); }
+        deleteData(offset, count) { this.replaceData(offset, count, ""); }
+        replaceData(offset, count, data) {
+            const d = this.data; offset >>>= 0;
+            if (offset > d.length) throw new DOMException("Failed to execute 'replaceData' on 'CharacterData': The offset " + offset + " is greater than the node's length (" + d.length + ").", "IndexSizeError");
+            this.data = d.slice(0, offset) + String(data) + d.slice(offset + (count >>> 0));
+        }
+        get previousElementSibling() {
+            let n = this.previousSibling; while (n && n.nodeType !== 1) n = n.previousSibling; return n || null;
+        }
+        get nextElementSibling() {
+            let n = this.nextSibling; while (n && n.nodeType !== 1) n = n.nextSibling; return n || null;
+        }
+    }
+
+    class Text extends CharacterData {
         get wholeText() { return this.data; }
+        splitText(offset) {
+            const d = this.data; offset >>>= 0;
+            const t = _document.createTextNode(d.slice(offset));
+            this.data = d.slice(0, offset);
+            if (this.parentNode) this.parentNode.insertBefore(t, this.nextSibling);
+            return t;
+        }
     }
 
-    class Comment extends Node {
-        get data() { return ops.op_dom_get_text_content(_getNodeId(this)); }
-        set data(val) { ops.op_dom_set_text_content(_getNodeId(this), String(val)); }
+    class Comment extends CharacterData {}
+
+    class DocumentFragment extends Node {
+        getElementById(id) {
+            return this.querySelector('[id="' + String(id).replace(/["\\]/g, "\\$&") + '"]');
+        }
+        querySelector(sel) {
+            const id = ops.op_dom_query_selector(_getNodeId(this), String(sel));
+            return _wrapNode(id);
+        }
+        querySelectorAll(sel) {
+            const ids = ops.op_dom_query_selector_all(_getNodeId(this), String(sel));
+            return new NodeList(ids.map(_wrapNode).filter(Boolean));
+        }
+        get children() {
+            return new NodeList(ops.op_dom_get_child_elements_with_types(_getNodeId(this)), true);
+        }
+        get firstElementChild() {
+            return this.children[0] || null;
+        }
+        get lastElementChild() {
+            const list = this.children;
+            return list.length > 0 ? list[list.length - 1] : null;
+        }
+        get childElementCount() {
+            return this.children.length;
+        }
     }
 
-    class DocumentFragment extends Node {}
+    class ShadowRoot extends DocumentFragment {}
 
     let _currentScript = null;
     function _setCurrentScript(el) { _currentScript = el; }
@@ -1569,7 +1688,9 @@
         get domain() { return globalThis.location?.hostname || ""; }
         get location() { return globalThis.location; }
         set location(val) { if (globalThis.location) globalThis.location.href = val; }
-        get referrer() { return ""; }
+        get referrer() {
+            return (globalThis._browser_oxide && globalThis._browser_oxide.__documentReferrer) || "";
+        }
         get hidden() { return false; }
         get visibilityState() { return "visible"; }
         get cookie() {
@@ -1679,22 +1800,72 @@
     }
 
     // --- CSSOM ---
+    // Sheets owned by a <style> element read/write that element's text, so
+    // insertRule() is visible to selector matching and cssRules.
+    const _sheetOwner = new WeakMap();
+    const _splitRules = (text) => {
+        const out = []; let depth = 0, start = 0;
+        const s = String(text || "").replace(/\/\*[\s\S]*?\*\//g, "");
+        for (let i = 0; i < s.length; i++) {
+            const c = s[i];
+            if (c === "{") depth++;
+            else if (c === "}") { depth--; if (depth === 0) { const r = s.slice(start, i + 1).trim(); if (r) out.push(r); start = i + 1; } }
+            else if (c === ";" && depth === 0) { const r = s.slice(start, i + 1).trim(); if (r) out.push(r); start = i + 1; }
+        }
+        return out;
+    };
     class CSSStyleSheet {
         constructor(index) { this._index = index; }
         get type() { return "text/css"; }
         get disabled() { return false; }
-        get ownerNode() { return null; }
+        get ownerNode() { return _sheetOwner.get(this) || null; }
         get parentStyleSheet() { return null; }
-        get title() { return null; }
+        get title() { const o = _sheetOwner.get(this); return (o && o.getAttribute("title")) || null; }
         get media() { return { length: 0, mediaText: "" }; }
+        get href() { return null; }
         get cssRules() {
+            const o = _sheetOwner.get(this);
+            if (o) {
+                return _splitRules(o.textContent).map((r) => {
+                    const sel = r.includes("{") ? r.slice(0, r.indexOf("{")).trim() : "";
+                    return new CSSStyleRule({ selector_text: sel, css_text: r, rule_type: 1 });
+                });
+            }
             const raw = ops.op_dom_get_stylesheet_rules(this._index);
             return raw.map(r => new CSSStyleRule(r));
         }
         get rules() { return this.cssRules; }
-        insertRule(_rule, _index) { return 0; }
-        deleteRule(_index) {}
+        insertRule(rule, index = 0) {
+            const o = _sheetOwner.get(this);
+            if (!o) return 0;
+            const rules = _splitRules(o.textContent);
+            index >>>= 0;
+            if (index > rules.length) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': The index provided (" + index + ") is larger than the maximum index (" + rules.length + ").", "IndexSizeError");
+            const r = String(rule).trim();
+            if (!/\{[\s\S]*\}\s*$/.test(r) && !/^@import|^@namespace|^@charset/i.test(r)) throw new DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '" + rule + "'.", "SyntaxError");
+            rules.splice(index, 0, r);
+            o.textContent = rules.join("\n");
+            return index;
+        }
+        deleteRule(index) {
+            const o = _sheetOwner.get(this);
+            if (!o) return;
+            const rules = _splitRules(o.textContent);
+            rules.splice(index >>> 0, 1);
+            o.textContent = rules.join("\n");
+        }
+        addRule(sel, style, index) { const n = this.cssRules.length; this.insertRule(sel + "{" + style + "}", index === undefined ? n : index); return -1; }
+        removeRule(index) { this.deleteRule(index || 0); }
+        replaceSync() {}
+        replace() { return Promise.resolve(this); }
     }
+    const _styleSheets = new WeakMap();
+    const _sheetFor = (el) => {
+        if (!el.isConnected) return null;
+        let sh = _styleSheets.get(el);
+        if (!sh) { sh = Object.create(CSSStyleSheet.prototype); _sheetOwner.set(sh, el); _styleSheets.set(el, sh); }
+        return sh;
+    };
 
     class CSSStyleRule {
         constructor({ selector_text, css_text, rule_type }) {
@@ -1816,6 +1987,7 @@
     _tag(HTMLTemplateElement, "HTMLTemplateElement");
     _tag(HTMLPreElement, "HTMLPreElement");
     _tag(HTMLQuoteElement, "HTMLQuoteElement");
+    _tag(CharacterData, "CharacterData");
     _tag(Text, "Text");
     _tag(Comment, "Comment");
     _tag(DocumentFragment, "DocumentFragment");
@@ -1883,9 +2055,11 @@
     globalThis.HTMLPreElement = HTMLPreElement;
     globalThis.HTMLQuoteElement = HTMLQuoteElement;
     globalThis.SVGElement = Element;
+    globalThis.CharacterData = CharacterData;
     globalThis.Text = Text;
     globalThis.Comment = Comment;
     globalThis.DocumentFragment = DocumentFragment;
+    globalThis.ShadowRoot = ShadowRoot;
     globalThis.Document = Document;
     globalThis.NodeList = NodeList;
     globalThis.DOMTokenList = DOMTokenList;
@@ -2036,29 +2210,29 @@
     // Wrap DOM mutation methods to fire MO notifications
     const _origAppendChild = Node.prototype.appendChild;
     Node.prototype.appendChild = function(child) {
+        const added = (child && child.nodeType === 11) ? Array.from(child.childNodes || []) : [child];
         const result = _origAppendChild.call(this, child);
-        // Register iframes in the parent window's frame list (window[N] access)
         try {
-            if (typeof HTMLIFrameElement !== 'undefined' && child instanceof HTMLIFrameElement) {
-                const _fi = _appendedIframes.length;
-                _appendedIframes.push(child);
-                // Debug counter — readable via window.__ifAppendCount for diagnostics
-                try { globalThis.__ifAppendCount = (_appendedIframes.length); } catch (_) {}
-                // Define lazy getter for window[N] — contentWindow is created on demand
-                Object.defineProperty(globalThis, String(_fi), {
-                    get: function() { return _getIframeWindow(_appendedIframes[_fi]); },
-                    configurable: true, enumerable: false,
-                });
-                // Update window.length (= number of child frames)
-                try {
-                    Object.defineProperty(globalThis, 'length', {
-                        value: _appendedIframes.length, configurable: true, writable: true,
+            for (const n of added) {
+                if (typeof HTMLIFrameElement !== 'undefined' && n instanceof HTMLIFrameElement) {
+                    const _fi = _appendedIframes.length;
+                    _appendedIframes.push(n);
+                    try { globalThis.__ifAppendCount = (_appendedIframes.length); } catch (_) {}
+                    Object.defineProperty(globalThis, String(_fi), {
+                        get: function() { return _getIframeWindow(_appendedIframes[_fi]); },
+                        configurable: true, enumerable: false,
                     });
-                } catch (_) {}
+                    try {
+                        Object.defineProperty(globalThis, 'length', {
+                            value: _appendedIframes.length, configurable: true, writable: true,
+                        });
+                    } catch (_) {}
+                    try { _browser_oxide.__iframeInserted && _browser_oxide.__iframeInserted(n); } catch (_) {}
+                }
             }
         } catch (_) {}
         if (_moObservers.length > 0) {
-            _notifyMO("childList", _getNodeId(this), { target: this, addedNodes: [child] });
+            _notifyMO("childList", _getNodeId(this), { target: this, addedNodes: added });
         }
         return result;
     };
@@ -2074,35 +2248,40 @@
 
     const _origInsertBefore = Node.prototype.insertBefore;
     Node.prototype.insertBefore = function(newChild, refChild) {
+        const added = (newChild && newChild.nodeType === 11) ? Array.from(newChild.childNodes || []) : [newChild];
         const result = _origInsertBefore.call(this, newChild, refChild);
-        // Register iframes inserted via insertBefore (same logic as appendChild)
         try {
-            if (typeof HTMLIFrameElement !== 'undefined' && newChild instanceof HTMLIFrameElement
-                    && !_appendedIframes.includes(newChild)) {
-                const _fi = _appendedIframes.length;
-                _appendedIframes.push(newChild);
-                try { globalThis.__ifAppendCount = (_appendedIframes.length); } catch (_) {}
-                Object.defineProperty(globalThis, String(_fi), {
-                    get: function() { return _getIframeWindow(_appendedIframes[_fi]); },
-                    configurable: true, enumerable: false,
-                });
-                try {
-                    Object.defineProperty(globalThis, 'length', {
-                        value: _appendedIframes.length, configurable: true, writable: true,
+            for (const n of added) {
+                if (typeof HTMLIFrameElement !== 'undefined' && n instanceof HTMLIFrameElement
+                        && !_appendedIframes.includes(n)) {
+                    const _fi = _appendedIframes.length;
+                    _appendedIframes.push(n);
+                    try { globalThis.__ifAppendCount = (_appendedIframes.length); } catch (_) {}
+                    Object.defineProperty(globalThis, String(_fi), {
+                        get: function() { return _getIframeWindow(_appendedIframes[_fi]); },
+                        configurable: true, enumerable: false,
                     });
-                } catch (_) {}
+                    try {
+                        Object.defineProperty(globalThis, 'length', {
+                            value: _appendedIframes.length, configurable: true, writable: true,
+                        });
+                    } catch (_) {}
+                    try { _browser_oxide.__iframeInserted && _browser_oxide.__iframeInserted(n); } catch (_) {}
+                }
             }
         } catch (_) {}
         if (_moObservers.length > 0) {
-            _notifyMO("childList", _getNodeId(this), { target: this, addedNodes: [newChild] });
+            _notifyMO("childList", _getNodeId(this), { target: this, addedNodes: added });
         }
         return result;
     };
-
     const _origSetAttribute = Element.prototype.setAttribute;
     Element.prototype.setAttribute = function(name, value) {
         const oldVal = this.getAttribute(name);
         _origSetAttribute.call(this, name, value);
+        if (this instanceof HTMLImageElement && String(name).toLowerCase() === "src") {
+            try { _browser_oxide.__imgSrcChanged && _browser_oxide.__imgSrcChanged(this); } catch (_) {}
+        }
         if (_moObservers.length > 0) {
             _notifyMO("attributes", _getNodeId(this), { target: this, attributeName: name });
         }
@@ -2461,6 +2640,10 @@
     function _getIframeWindow(el) {
         let state = _iframeState.get(el);
         if (state) {
+            // A WindowProxy's identity is stable for the frame's lifetime
+            // (`iframe.contentWindow === iframe.contentWindow`, and equal to
+            // `event.source` of its messages) across navigations.
+            if (state._crossOrigin) return state.contentWindow;
             // Cross-origin transition: a script creates an iframe with no src, accesses
             // contentWindow (creates child realm), then sets src to a cross-origin URL and re-accesses.
             // When src changes to cross-origin, invalidate the cached realm and return a
@@ -2474,12 +2657,41 @@
                     const _sOrig = _xOrigin(_cSrc);
                     if (_sOrig !== _pOrig) {
                         const _xM = 'Blocked a frame with origin "' + _pOrig + '" from accessing a cross-origin frame.';
-                        const _xo2 = new Proxy({}, {
-                            get(t, p) { if (typeof p === 'symbol') return undefined; throw new DOMException(_xM, 'SecurityError'); },
-                            set() { throw new DOMException(_xM, 'SecurityError'); },
-                            has() { return false; },
+                        if (!globalThis._toChildMessages) globalThis._toChildMessages = [];
+                        const _cNodeId = _getNodeId(el);
+                        const _crossWin2 = {
+                            postMessage: function(msg, targetOrigin, transfer) {
+                                try {
+                                    globalThis._toChildMessages.push({
+                                        nodeId: _cNodeId,
+                                        data: msg,
+                                        origin: (globalThis.location && globalThis.location.origin) || '',
+                                        targetOrigin: String(targetOrigin || '*')
+                                    });
+                                } catch (_) {}
+                            },
+                            get closed() { return false; },
+                            get length() { return 0; }
+                        };
+                        const _xo2 = new Proxy(_crossWin2, {
+                            get(t, p) {
+                                if (p in t) return t[p];
+                                if (p === 'self' || p === 'window' || p === 'frames') return _xo2;
+                                if (p === 'top') return globalThis.top || globalThis;
+                                if (p === 'parent') return globalThis;
+                                if (typeof p === 'symbol') return undefined;
+                                throw new DOMException(_xM, 'SecurityError');
+                            },
+                            set(t, p, v) {
+                                if (p === 'location') {
+                                    try { el.src = String(v); } catch (_) {}
+                                    return true;
+                                }
+                                throw new DOMException(_xM, 'SecurityError');
+                            },
+                            has(t, p) { return p in t || p === 'self' || p === 'window'; },
                         });
-                        const _xoS2 = { contentWindow: _xo2, contentDocument: null, _realmId: undefined, _processedSrcdoc: '' };
+                        const _xoS2 = { contentWindow: _xo2, contentDocument: null, _realmId: undefined, _processedSrcdoc: '', _crossOrigin: true };
                         _iframeState.set(el, _xoS2);
                         return _xo2;
                     }
@@ -2522,15 +2734,41 @@
                 const _srcOrigin = _xOrigin(_iSrc);
                 if (_srcOrigin !== _pOrigin) {
                     const _xMsg = 'Blocked a frame with origin "' + _pOrigin + '" from accessing a cross-origin frame.';
-                    const _xo = new Proxy({}, {
+                    if (!globalThis._toChildMessages) globalThis._toChildMessages = [];
+                    const _cNodeId = _getNodeId(el);
+                    const _crossWin = {
+                        postMessage: function(msg, targetOrigin, transfer) {
+                            try {
+                                globalThis._toChildMessages.push({
+                                    nodeId: _cNodeId,
+                                    data: msg,
+                                    origin: (globalThis.location && globalThis.location.origin) || '',
+                                    targetOrigin: String(targetOrigin || '*')
+                                });
+                            } catch (_) {}
+                        },
+                        get closed() { return false; },
+                        get length() { return 0; }
+                    };
+                    const _xo = new Proxy(_crossWin, {
                         get(t, p) {
+                            if (p in t) return t[p];
+                            if (p === 'self' || p === 'window' || p === 'frames') return _xo;
+                            if (p === 'top') return globalThis.top || globalThis;
+                            if (p === 'parent') return globalThis;
                             if (typeof p === 'symbol') return undefined;
                             throw new DOMException(_xMsg, 'SecurityError');
                         },
-                        set() { throw new DOMException(_xMsg, 'SecurityError'); },
-                        has() { return false; },
+                        set(t, p, v) {
+                            if (p === 'location') {
+                                try { el.src = String(v); } catch (_) {}
+                                return true;
+                            }
+                            throw new DOMException(_xMsg, 'SecurityError');
+                        },
+                        has(t, p) { return p in t || p === 'self' || p === 'window'; },
                     });
-                    const _xoState = { contentWindow: _xo, contentDocument: null, _realmId: undefined, _processedSrcdoc: '' };
+                    const _xoState = { contentWindow: _xo, contentDocument: null, _realmId: undefined, _processedSrcdoc: '', _crossOrigin: true };
                     _iframeState.set(el, _xoState);
                     _registerFrame(_xo, el);
                     return _xo;
@@ -2960,6 +3198,22 @@
                 'WebGLRenderingContext', 'WebGL2RenderingContext',
                 'DOMMatrix', 'DOMMatrixReadOnly', 'DOMPoint',
                 'DOMRect', 'DOMRectReadOnly',
+                // Window operations (non-enumerable, so the enumerable-key
+                // sweep above misses them). Chrome's about:blank frame has
+                // the full Window surface.
+                'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval',
+                'requestAnimationFrame', 'cancelAnimationFrame',
+                'requestIdleCallback', 'cancelIdleCallback',
+                'matchMedia', 'getComputedStyle', 'getSelection', 'atob', 'btoa',
+                'alert', 'confirm', 'prompt', 'print', 'open', 'stop', 'focus', 'blur',
+                'scroll', 'scrollTo', 'scrollBy', 'moveTo', 'moveBy', 'resizeTo', 'resizeBy',
+                'createImageBitmap',
+                'customElements', 'speechSynthesis', 'trustedTypes', 'scheduler', 'caches',
+                'cookieStore', 'CanvasGradient', 'CanvasPattern', 'TextMetrics',
+                'HTMLIFrameElement', 'HTMLDivElement', 'HTMLSpanElement', 'HTMLScriptElement',
+                'HTMLStyleElement', 'HTMLTemplateElement', 'SVGElement', 'Text', 'Comment',
+                'NavigatorUAData', 'MediaDevices', 'GPU', 'StorageManager',
+                'FontFace', 'FontFaceSet', 'Image', 'Audio', 'Option',
             ];
             for (const _ak of _apisToCopy) {
                 try {

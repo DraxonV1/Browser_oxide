@@ -262,30 +262,26 @@ pub fn op_dom_query_selector(
 ) -> i32 {
     let state = state.borrow::<DomState>();
     let id = NodeId::from_raw(node_id as u32);
-    let element = match DomElement::new(&state.dom, id) {
-        Some(el) => el,
-        None => {
-            // For Document node, search from first element child
-            let children = state.dom.child_elements(id);
-            if children.is_empty() {
-                return -1;
-            }
-            match DomElement::new(&state.dom, children[0]) {
-                Some(el) => {
-                    // Search from root element
-                    if let Ok(Some(found)) = crate::css_selectors::query_selector(&el, selector) {
-                        return found.node_id().to_raw() as i32;
-                    }
-                    return -1;
-                }
-                None => return -1,
-            }
-        }
+    let found = match DomElement::new(&state.dom, id) {
+        Some(element) => crate::css_selectors::query_selector(&element, selector),
+        // Document / DocumentFragment / ShadowRoot: every element child is
+        // a candidate, not just the first one's descendants.
+        None => crate::css_selectors::query_selector_in_children(
+            &root_child_elements(&state.dom, id),
+            selector,
+        ),
     };
-    match crate::css_selectors::query_selector(&element, selector) {
+    match found {
         Ok(Some(found)) => found.node_id().to_raw() as i32,
         _ => -1,
     }
+}
+
+fn root_child_elements(dom: &crate::dom::Dom, id: NodeId) -> Vec<DomElement<'_>> {
+    dom.child_elements(id)
+        .into_iter()
+        .filter_map(|c| DomElement::new(dom, c))
+        .collect()
 }
 
 #[op2]
@@ -297,21 +293,18 @@ pub fn op_dom_query_selector_all(
 ) -> Vec<i32> {
     let state = state.borrow::<DomState>();
     let id = NodeId::from_raw(node_id as u32);
-    // For document or element, try to build a DomElement for querying
-    let root_el = DomElement::new(&state.dom, id).or_else(|| {
-        let children = state.dom.child_elements(id);
-        children
-            .first()
-            .and_then(|&c| DomElement::new(&state.dom, c))
-    });
-    match root_el {
-        Some(el) => crate::css_selectors::query_selector_all(&el, &selector)
-            .unwrap_or_default()
-            .iter()
-            .map(|e| e.node_id().to_raw() as i32)
-            .collect(),
-        None => vec![],
-    }
+    let found = match DomElement::new(&state.dom, id) {
+        Some(element) => crate::css_selectors::query_selector_all(&element, &selector),
+        None => crate::css_selectors::query_selector_all_in_children(
+            &root_child_elements(&state.dom, id),
+            &selector,
+        ),
+    };
+    found
+        .unwrap_or_default()
+        .iter()
+        .map(|e| e.node_id().to_raw() as i32)
+        .collect()
 }
 
 #[op2(fast)]

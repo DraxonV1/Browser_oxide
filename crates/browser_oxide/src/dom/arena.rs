@@ -159,6 +159,17 @@ impl Dom {
             );
             return;
         }
+
+        // W3C DOM: if child is DocumentFragment, unpack and append each of its children
+        if matches!(self.get(child).map(|n| &n.data), Some(crate::dom::node::NodeData::DocumentFragment)) {
+            let mut current = self.get(child).and_then(|n| n.first_child);
+            while let Some(c) = current {
+                let next = self.get(c).and_then(|n| n.next_sibling);
+                self.append_child(parent, c);
+                current = next;
+            }
+            return;
+        }
         self.detach(child);
 
         let old_last = self.get(parent).and_then(|n| n.last_child);
@@ -196,6 +207,17 @@ impl Dom {
                 "[dom] cycle prevented in insert_before: child {:?} is parent {:?} or one of its ancestors — skipping",
                 child, parent
             );
+            return;
+        }
+
+        // W3C DOM: if child is DocumentFragment, unpack and insert each child before reference
+        if matches!(self.get(child).map(|n| &n.data), Some(crate::dom::node::NodeData::DocumentFragment)) {
+            let mut current = self.get(child).and_then(|n| n.first_child);
+            while let Some(c) = current {
+                let next = self.get(c).and_then(|n| n.next_sibling);
+                self.insert_before(parent, c, reference);
+                current = next;
+            }
             return;
         }
         self.detach(child);

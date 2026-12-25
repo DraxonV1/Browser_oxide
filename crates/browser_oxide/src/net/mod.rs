@@ -8,6 +8,7 @@ pub mod blocker;
 pub mod compression;
 pub mod cookies;
 pub mod csp;
+pub mod data_url;
 pub mod error;
 pub mod h1_client;
 pub mod h2_client;
@@ -773,6 +774,22 @@ impl HttpClient {
             return Ok(resp);
         }
         self.get_with_exact_headers(&current_url, headers).await
+    }
+
+    /// Navigate an `<iframe>` embedded in the document at `parent_url`:
+    /// subframe navigation headers (see [`headers::subframe_nav_headers`]),
+    /// following redirects. High-entropy client hints go only to a
+    /// same-origin frame: Chrome's default `ch-*` permissions policy is
+    /// `'self'`, so a cross-origin frame never receives them undelegated.
+    pub async fn get_subframe(&self, url: &str, parent_url: &str) -> Result<Response, NetError> {
+        let host = Url::parse(url)?
+            .host_str()
+            .ok_or_else(|| NetError::Http(format!("no host in URL: {url}")))?
+            .to_string();
+        let accept_ch_upgraded = headers::fetch_site(url, Some(parent_url)) == "same-origin"
+            && self.has_accept_ch(&host).await;
+        let hdrs = headers::subframe_nav_headers(&self.profile, url, parent_url, accept_ch_upgraded);
+        self.get_follow_exact_headers(url, &hdrs, 10).await
     }
 
     /// GET with caller-provided extra headers (e.g., from JS fetch init.headers).

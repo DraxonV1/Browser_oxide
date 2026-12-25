@@ -47,11 +47,14 @@ pub fn computed_to_taffy(style: &ComputedStyle, ctx: &ResolveContext) -> taffy::
     ts.padding.bottom = css_to_lp(style, &PropertyId::PaddingBottom, ctx);
     ts.padding.left = css_to_lp(style, &PropertyId::PaddingLeft, ctx);
 
-    // Border
-    ts.border.top = css_to_border(style, &PropertyId::BorderTopWidth, ctx);
-    ts.border.right = css_to_border(style, &PropertyId::BorderRightWidth, ctx);
-    ts.border.bottom = css_to_border(style, &PropertyId::BorderBottomWidth, ctx);
-    ts.border.left = css_to_border(style, &PropertyId::BorderLeftWidth, ctx);
+    // Border (used width is 0 unless the side has a visible border-style)
+    ts.border.top = css_to_border(style, &PropertyId::BorderTopWidth, &PropertyId::BorderTopStyle, ctx);
+    ts.border.right =
+        css_to_border(style, &PropertyId::BorderRightWidth, &PropertyId::BorderRightStyle, ctx);
+    ts.border.bottom =
+        css_to_border(style, &PropertyId::BorderBottomWidth, &PropertyId::BorderBottomStyle, ctx);
+    ts.border.left =
+        css_to_border(style, &PropertyId::BorderLeftWidth, &PropertyId::BorderLeftStyle, ctx);
 
     // Flex
     if let Some(CssValue::FlexDirection(fd)) = style.get(&PropertyId::FlexDirection) {
@@ -161,11 +164,16 @@ fn css_to_lp(
 
 fn css_to_border(
     style: &ComputedStyle,
-    prop: &PropertyId,
+    width: &PropertyId,
+    line_style: &PropertyId,
     ctx: &ResolveContext,
 ) -> taffy::LengthPercentage {
-    match style.get(prop) {
-        Some(CssValue::Length(l)) => taffy::LengthPercentage::length(resolve_length(l, ctx)),
+    let visible = matches!(
+        style.get(line_style),
+        Some(CssValue::BorderStyle(s)) if s.has_width()
+    );
+    match style.get(width) {
+        Some(CssValue::Length(l)) if visible => taffy::LengthPercentage::length(resolve_length(l, ctx)),
         _ => taffy::LengthPercentage::length(0.0),
     }
 }

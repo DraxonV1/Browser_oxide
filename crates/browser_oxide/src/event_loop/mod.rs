@@ -430,6 +430,42 @@ impl BrowserEventLoop {
         self.run_until_idle(timeout).await
     }
 
+    /// Console messages recorded by this realm so far, as `(level, text)`
+    /// with level one of `log`/`info`/`warn`/`error`/`debug`.
+    pub fn console_messages(&mut self) -> Vec<(&'static str, String)> {
+        use crate::js_runtime::state::{ConsoleLevel, DomState};
+        let state = self.runtime.inner().op_state();
+        let state = state.borrow();
+        state
+            .borrow::<DomState>()
+            .console_output
+            .iter()
+            .map(|m| {
+                let level = match m.level {
+                    ConsoleLevel::Log => "log",
+                    ConsoleLevel::Info => "info",
+                    ConsoleLevel::Warn => "warn",
+                    ConsoleLevel::Error => "error",
+                    ConsoleLevel::Debug => "debug",
+                };
+                (level, m.args.join(" "))
+            })
+            .collect()
+    }
+
+    /// Record an exception that escaped to the top level (script
+    /// evaluation, timer or promise job) in the console, as Chrome reports
+    /// it: `Uncaught <error>`.
+    pub fn report_uncaught(&mut self, error: &deno_core::error::AnyError) {
+        use crate::js_runtime::state::{ConsoleLevel, ConsoleMessage, DomState};
+        let state = self.runtime.inner().op_state();
+        let mut state = state.borrow_mut();
+        state.borrow_mut::<DomState>().console_output.push(ConsoleMessage {
+            level: ConsoleLevel::Error,
+            args: vec![format!("Uncaught {error}")],
+        });
+    }
+
     /// Get the underlying runtime.
     pub fn runtime(&self) -> &BrowserJsRuntime {
         &self.runtime

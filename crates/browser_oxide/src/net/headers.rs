@@ -41,6 +41,99 @@ pub fn nav_headers_for_url(
     hdrs
 }
 
+/// `Sec-Fetch-Site` for a request to `target_url` initiated by a document
+/// at `initiator` (`None` = no initiating document, treated cross-site).
+pub fn fetch_site(target_url: &str, initiator: Option<&str>) -> &'static str {
+    let Some(initiator) = initiator else {
+        return "cross-site";
+    };
+    match (url::Url::parse(target_url), url::Url::parse(initiator)) {
+        (Ok(t), Ok(i)) if t.origin() == i.origin() => "same-origin",
+        (Ok(t), Ok(i)) if same_site(&t, &i) => "same-site",
+        _ => "cross-site",
+    }
+}
+
+/// Navigation headers for an `<iframe>` document request embedded in the
+/// document at `parent_url`: the profile's navigation set with
+/// `Sec-Fetch-Dest: iframe`, a `Sec-Fetch-Site` relative to the parent, no
+/// `Sec-Fetch-User` (no user activation), and a `Referer` per the default
+/// `strict-origin-when-cross-origin` policy.
+pub fn subframe_nav_headers(
+    profile: &StealthProfile,
+    url: &str,
+    parent_url: &str,
+    accept_ch_upgraded: bool,
+) -> Vec<(String, String)> {
+    let mut hdrs = nav_headers_for_url(profile, url, accept_ch_upgraded);
+    hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("sec-fetch-user"));
+    let site = fetch_site(url, Some(parent_url));
+    for (k, v) in hdrs.iter_mut() {
+        if k.eq_ignore_ascii_case("sec-fetch-site") {
+            *v = site.to_string();
+        } else if k.eq_ignore_ascii_case("sec-fetch-dest") {
+            *v = "iframe".to_string();
+        }
+    }
+    if let Some(referer) = default_referrer(parent_url, url) {
+        let pos = hdrs
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-dest"))
+            .map_or(hdrs.len(), |p| p + 1);
+        hdrs.insert(pos, ("referer".to_string(), referer));
+    }
+    hdrs
+}
+
+/// Headers for a classic `<script src>` fetch made by the document at
+/// `document_url`: `no-cors` mode (so no `Origin`), `Sec-Fetch-Dest:
+/// script`, `Sec-Fetch-Site` relative to the document, and a
+/// `strict-origin-when-cross-origin` `Referer`.
+pub fn script_subresource_headers(
+    profile: &StealthProfile,
+    url: &str,
+    document_url: &str,
+) -> Vec<(String, String)> {
+    let mut hdrs = nav_headers_fetch(profile, url, Some(document_url));
+    hdrs.retain(|(k, _)| !k.eq_ignore_ascii_case("origin") && !k.eq_ignore_ascii_case("referer"));
+    for (k, v) in hdrs.iter_mut() {
+        if k.eq_ignore_ascii_case("sec-fetch-mode") {
+            *v = "no-cors".to_string();
+        } else if k.eq_ignore_ascii_case("sec-fetch-dest") {
+            *v = "script".to_string();
+        }
+    }
+    if let Some(referer) = default_referrer(document_url, url) {
+        let pos = hdrs
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .unwrap_or(hdrs.len());
+        hdrs.insert(pos, ("referer".to_string(), referer));
+    }
+    hdrs
+}
+
+/// `Referer` under `strict-origin-when-cross-origin`: full URL (minus
+/// fragment and credentials) same-origin, origin-only cross-origin, and
+/// none on an HTTPS→HTTP downgrade.
+pub fn default_referrer(referrer: &str, target: &str) -> Option<String> {
+    let mut r = url::Url::parse(referrer).ok()?;
+    if !matches!(r.scheme(), "http" | "https") {
+        return None;
+    }
+    let t = url::Url::parse(target).ok()?;
+    if r.scheme() == "https" && t.scheme() == "http" {
+        return None;
+    }
+    if r.origin() == t.origin() {
+        r.set_fragment(None);
+        let _ = r.set_username("");
+        let _ = r.set_password(None);
+        return Some(r.to_string());
+    }
+    Some(format!("{}/", r.origin().ascii_serialization()))
+}
+
 /// Replace `accept-language` in `hdrs` with the region-appropriate value
 /// for `url`, using the browser family's q-step convention. No-op if the
 /// URL's TLD has no regional override registered.
@@ -269,25 +362,7 @@ pub fn chrome_headers_fetch(
     ));
 
     // Compute sec-fetch-site from target vs origin.
-    let site = match origin {
-        Some(origin) => {
-            let t = url::Url::parse(target_url).ok();
-            let o = url::Url::parse(origin).ok();
-            match (t, o) {
-                (Some(tu), Some(ou)) => {
-                    if tu.host_str() == ou.host_str() {
-                        "same-origin"
-                    } else if same_site(&tu, &ou) {
-                        "same-site"
-                    } else {
-                        "cross-site"
-                    }
-                }
-                _ => "cross-site",
-            }
-        }
-        None => "cross-site",
-    };
+    let site = fetch_site(target_url, origin);
     headers.push(("sec-fetch-site".to_string(), site.to_string()));
     headers.push(("sec-fetch-mode".to_string(), "cors".to_string()));
     headers.push(("sec-fetch-dest".to_string(), "empty".to_string()));
@@ -635,25 +710,7 @@ pub fn firefox_headers_fetch(
         "gzip, deflate, br, zstd".to_string(),
     ));
 
-    let site = match origin {
-        Some(origin) => {
-            let t = url::Url::parse(target_url).ok();
-            let o = url::Url::parse(origin).ok();
-            match (t, o) {
-                (Some(tu), Some(ou)) => {
-                    if tu.host_str() == ou.host_str() {
-                        "same-origin"
-                    } else if same_site(&tu, &ou) {
-                        "same-site"
-                    } else {
-                        "cross-site"
-                    }
-                }
-                _ => "cross-site",
-            }
-        }
-        None => "cross-site",
-    };
+    let site = fetch_site(target_url, origin);
     headers.push(("sec-fetch-dest".to_string(), "empty".to_string()));
     headers.push(("sec-fetch-mode".to_string(), "cors".to_string()));
     headers.push(("sec-fetch-site".to_string(), site.to_string()));

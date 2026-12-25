@@ -7,6 +7,12 @@
 ((globalThis) => {
     const ops = Deno.core.ops;
     const _browser_oxide = globalThis.__browser_oxide;
+    // Private trust minter from event_bootstrap; the global handle is
+    // removed so worker code cannot mint trusted events.
+    const _markTrusted = (typeof globalThis.__bo_mark_trusted === "function")
+        ? globalThis.__bo_mark_trusted
+        : (ev) => ev;
+    try { delete globalThis.__bo_mark_trusted; } catch (_e) {}
 
     // Helper: read from stealth profile or use default
     const _p = (key, fallback) => {
@@ -268,17 +274,11 @@
             const data = deserializer
                 ? deserializer(payload && payload.data)
                 : payload && payload.data;
-            const event = {
-                type: "message",
-                data,
-                origin: "",
-                lastEventId: "",
-                source: null,
-                ports: [],
-                timeStamp: Date.now(),
-            };
-            // Use Event constructor from interfaces_bootstrap
-            const ev = new MessageEvent("message", { data });
+            // A UA-delivered message: trusted, empty origin, null source
+            // (worker scripts gate eval on exactly these).
+            const ev = _markTrusted(new MessageEvent("message", {
+                data, origin: "", lastEventId: "", source: null, ports: [],
+            }));
             self.dispatchEvent(ev);
         }
     }

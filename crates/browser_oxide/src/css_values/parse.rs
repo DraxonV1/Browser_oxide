@@ -30,6 +30,19 @@ pub fn parse_property(
         "margin" => return parse_box_shorthand(value_trimmed, important, "margin"),
         "padding" => return parse_box_shorthand(value_trimmed, important, "padding"),
         "overflow" => return parse_overflow_shorthand(value_trimmed, important),
+        "border" => {
+            return parse_border_sides_shorthand(value_trimmed, important, &["top", "right", "bottom", "left"])
+        }
+        "border-top" => return parse_border_sides_shorthand(value_trimmed, important, &["top"]),
+        "border-right" => return parse_border_sides_shorthand(value_trimmed, important, &["right"]),
+        "border-bottom" => return parse_border_sides_shorthand(value_trimmed, important, &["bottom"]),
+        "border-left" => return parse_border_sides_shorthand(value_trimmed, important, &["left"]),
+        "border-width" => {
+            return parse_border_box_shorthand(value_trimmed, important, "width", parse_border_width)
+        }
+        "border-style" => {
+            return parse_border_box_shorthand(value_trimmed, important, "style", parse_border_style)
+        }
         _ => {}
     }
 
@@ -49,6 +62,9 @@ pub fn parse_property(
         }
         "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
             parse_border_width(value_trimmed)?
+        }
+        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            parse_border_style(value_trimmed)?
         }
         "box-sizing" => parse_box_sizing(value_trimmed)?,
         "overflow-x" | "overflow-y" => parse_overflow(value_trimmed)?,
@@ -227,6 +243,110 @@ fn parse_border_width(value: &[ComponentValue<'_>]) -> Result<CssValue, ValueErr
     Err(ValueError::InvalidValue(
         "expected border-width value".into(),
     ))
+}
+
+fn parse_border_style(value: &[ComponentValue<'_>]) -> Result<CssValue, ValueError> {
+    let ident = expect_single_ident(value)?;
+    BorderStyle::from_keyword(&ident)
+        .map(CssValue::BorderStyle)
+        .ok_or_else(|| ValueError::InvalidValue(format!("invalid border-style: {ident}")))
+}
+
+fn non_whitespace<'a, 'b>(value: &'a [ComponentValue<'b>]) -> Vec<&'a ComponentValue<'b>> {
+    value
+        .iter()
+        .filter(|v| {
+            !matches!(
+                v,
+                ComponentValue::Token(Token {
+                    kind: TokenKind::Whitespace,
+                    ..
+                })
+            )
+        })
+        .collect()
+}
+
+/// `border-width` / `border-style`: 1–4 values in top/right/bottom/left
+/// box order, each parsed by `parse_one`.
+fn parse_border_box_shorthand(
+    value: &[ComponentValue<'_>],
+    important: bool,
+    kind: &str,
+    parse_one: fn(&[ComponentValue<'_>]) -> Result<CssValue, ValueError>,
+) -> Result<Vec<PropertyDeclaration>, ValueError> {
+    let parts = non_whitespace(value);
+    let idx: [usize; 4] = match parts.len() {
+        1 => [0, 0, 0, 0],
+        2 => [0, 1, 0, 1],
+        3 => [0, 1, 2, 1],
+        4 => [0, 1, 2, 3],
+        _ => return Err(ValueError::InvalidValue(format!("invalid border-{kind} shorthand"))),
+    };
+    ["top", "right", "bottom", "left"]
+        .iter()
+        .zip(idx)
+        .map(|(side, i)| {
+            Ok(PropertyDeclaration {
+                property: PropertyId::from_name(&format!("border-{side}-{kind}")),
+                value: parse_one(std::slice::from_ref(parts[i]))?,
+                important,
+            })
+        })
+        .collect()
+}
+
+/// `border` / `border-<side>`: `<line-width> || <line-style> || <color>` in
+/// any order. Omitted width/style reset to `medium`/`none`; the color is
+/// accepted but not tracked (no border-color longhands).
+fn parse_border_sides_shorthand(
+    value: &[ComponentValue<'_>],
+    important: bool,
+    sides: &[&str],
+) -> Result<Vec<PropertyDeclaration>, ValueError> {
+    let parts = non_whitespace(value);
+    if parts.is_empty() || parts.len() > 3 {
+        return Err(ValueError::InvalidValue("invalid border shorthand".into()));
+    }
+    let mut width: Option<CssValue> = None;
+    let mut style: Option<CssValue> = None;
+    let mut color_seen = false;
+    for part in parts {
+        let one = std::slice::from_ref(part);
+        if style.is_none() {
+            if let Ok(s) = parse_border_style(one) {
+                style = Some(s);
+                continue;
+            }
+        }
+        if width.is_none() {
+            if let Ok(w) = parse_border_width(one) {
+                width = Some(w);
+                continue;
+            }
+        }
+        if !color_seen && parse_color(one).is_ok() {
+            color_seen = true;
+            continue;
+        }
+        return Err(ValueError::InvalidValue("invalid border shorthand component".into()));
+    }
+    let width = width.unwrap_or(CssValue::Length(Length::Px(3.0)));
+    let style = style.unwrap_or(CssValue::BorderStyle(BorderStyle::None));
+    let mut out = Vec::with_capacity(sides.len() * 2);
+    for side in sides {
+        out.push(PropertyDeclaration {
+            property: PropertyId::from_name(&format!("border-{side}-width")),
+            value: width.clone(),
+            important,
+        });
+        out.push(PropertyDeclaration {
+            property: PropertyId::from_name(&format!("border-{side}-style")),
+            value: style.clone(),
+            important,
+        });
+    }
+    Ok(out)
 }
 
 fn parse_box_sizing(value: &[ComponentValue<'_>]) -> Result<CssValue, ValueError> {

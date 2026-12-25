@@ -173,6 +173,8 @@ pub fn create_runtime_with_signals(
     dom: Dom,
     options: BrowserRuntimeOptions,
 ) -> (JsRuntime, NavSignal) {
+    static INIT_V8_FLAGS: std::sync::Once = std::sync::Once::new();
+    // standard V8 stack size
     let mut state = DomState::new(dom);
     state.stylesheets = options.stylesheets;
     if let Some(storage) = options.storage {
@@ -182,6 +184,14 @@ pub fn create_runtime_with_signals(
         state = state.with_base_url(url);
     }
     state.update_cached_rules();
+    // Layout viewport = the profile's window inner size (the same numbers
+    // `innerWidth`/`innerHeight` report), not a fixed 1920×1080.
+    if let Some(p) = &options.stealth_profile {
+        state.layout_engine = crate::layout::LayoutEngine::new(crate::layout::Viewport::new(
+            p.inner_width as f32,
+            p.inner_height as f32,
+        ));
+    }
 
     // P2 — ES-module loader for document `<script type="module">`. Resolves
     // relative specifiers + fetches the import graph through the shared HTTP
